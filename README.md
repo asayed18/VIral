@@ -1,6 +1,6 @@
-# larp (Community Enhanced Fork)
+# VIral
 
-A modified version of [VIctory](https://github.com/Marvisak/VIctory), a
+A modified version of [larp](https://github.com/gamingwithhomie/larp) (built on [VIctory](https://github.com/Marvisak/VIctory)), a
 compatibility layer that runs an Xbox Series title natively on Windows from
 files the user supplies.
 
@@ -22,9 +22,9 @@ developer or publisher.
 
 ---
 
-## Original Stock Source vs. Enhanced Fork
+## Original Stock Source vs. VIral
 
-Both the **untouched original `larp` release (`1c2a608`)** and our **Community Enhanced Fork** are preserved in this repository:
+Both the **untouched original `larp` release (`1c2a608`)** and this **VIral** fork are preserved:
 
 | Version | Branch / Release | Direct Source ZIP |
 |---|---|---|
@@ -75,14 +75,17 @@ If you hit an issue not covered above, generate a sanitized log archive (your **
 & "C:\path\to\Larp\bin\larp.exe" zip-logs
 ```
 
-Attach the generated `Larp\logs\larp-logs-*.zip` along with your GPU, driver version, CPU, RAM, and launcher (`series-s` / `series-x`) in **[GitHub Issues](https://github.com/gamingwithhomie/larp/issues)**.
+Attach the generated `Larp\logs\larp-logs-*.zip` along with your GPU, driver version, CPU, RAM, and launcher (`series-s` / `series-x`) in **[GitHub Issues](https://github.com/asayed18/VIral/issues)**.
 
 ---
 
-## What's Added in This Fork
+## What's Added in VIral
 
-Features ported from **Darner** (`GPL-3.0-or-later`) and community patches into `larp.exe`:
+Built on **larp** (Community Enhanced Fork) + **Darner** (`GPL-3.0-or-later`) patches, with additional VIral optimizations:
 
+- **DLSS black-screen fix path** — use `LARP_UPSCALER=dlss` (Streamline) to avoid FSR4 shader-translation failures (`malformed shader: no DXIL part`) that produced black output.
+- **`watch.rs` guard micro-optimization** — known-view path skips redundant lock + `views` BTreeSet insert (one mutex acquisition instead of two).
+- **Stable baseline settings** — `settings.ini` tuned for GTA VI baseline runs (`resolution = 1920x1080`, `upscaler_mode = performance`) with profiling via `LARP_GPU_TIMING=1`.
 - **Phone Call & Voice Audio Fix (`xapu.dll` + `acphal.dll` + XMA2)** — full `DECODE_CONVERT_OPUS` and `CONVERT_PCM` sample-rate/pitch conversion, unaligned output safety, `ApuHeapGetState`, and XMA2 overlap-buffer carry/resume so in-game phone calls play cleanly.
 - **Custom Output Resolution Fix (`1440p` / `1080p` / `936p` / `720p`)** — prevents the `System Init` Frame 0 (`+0x247AF2D`) assert when setting custom output resolutions in `settings.ini` or `F10`.
 
