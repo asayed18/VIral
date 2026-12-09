@@ -1576,9 +1576,18 @@ pub(crate) fn present(
                     generator.name()
                 );
             }
-            p.failures += 1;
-            if p.failures >= FAILURES_TO_GIVE_UP {
-                give_up(generator, format_args!("{FAILURES_TO_GIVE_UP} generations failed in a row, the last: {why}"));
+            // While pipelines are still being made, draws of this frame
+            // were dropped for want of one, so the depth and motion inputs
+            // NGX reads are incomplete and its evaluation refuses them
+            // (0xbad00005, observed squarely in that phase): counted, they
+            // gave up frame generation for the rest of a run that would
+            // have generated cleanly once the queue drained. Failures in
+            // that phase are presented as-is and not counted.
+            if crate::pipeline::making() == 0 {
+                p.failures += 1;
+                if p.failures >= FAILURES_TO_GIVE_UP {
+                    give_up(generator, format_args!("{FAILURES_TO_GIVE_UP} generations failed in a row, the last: {why}"));
+                }
             }
         }
         // The title's picture is in ours: shown from there, once.
