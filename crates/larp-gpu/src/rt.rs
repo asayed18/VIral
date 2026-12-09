@@ -191,15 +191,43 @@ unsafe impl Sync for Ready {}
 
 static READY: OnceLock<Option<Ready>> = OnceLock::new();
 
-/// `LARP_RT=off`: host ray tracing stays off whatever the device has
-/// (the tier-<1.1 path below): the title's build calls make no structures
-/// and its ray-query dispatches are dropped. For a card or a scene where
-/// the host structures and traversals cost more than the effects do.
+/// Whether host ray tracing is off: 0 auto (on tier 1.1+, the default),
+/// 1 off. From `LARP_RT=off` at first ask, and live from the settings
+/// menu (`set_mode`): off is the tier-<1.1 path below — the title's build
+/// calls make no structures and its ray-query dispatches are dropped.
+/// For a card or a scene where the host structures and traversals cost
+/// more than the effects do. The ready state itself is made once, at the
+/// first ask while on, and kept across toggles.
+static RT_MODE: std::sync::atomic::AtomicU8 = std::sync::atomic::AtomicU8::new(0);
+
+fn rt_mode() -> u8 {
+    static ENV_READ: std::sync::Once = std::sync::Once::new();
+    ENV_READ.call_once(|| {
+        if std::env::var("LARP_RT").is_ok_and(|v| v.trim().eq_ignore_ascii_case("off")) {
+            RT_MODE.store(1, Ordering::Relaxed);
+        }
+    });
+    RT_MODE.load(Ordering::Relaxed)
+}
+
+/// The settings menu's ray-tracing switch (`LARP_RT`'s live twin):
+/// `off` keeps host ray tracing off whatever the device has; turning it
+/// back on takes effect at the next builder ask (which makes the ready
+/// state then if it was never made).
+pub fn set_mode(off: bool) {
+    let want = u8::from(off);
+    if rt_mode() != want {
+        RT_MODE.store(want, Ordering::Relaxed);
+        if off {
+            tracing::info!("host ray tracing: off (settings)");
+        } else {
+            tracing::info!("host ray tracing: on (settings; tier 1.1+ device permitting)");
+        }
+    }
+}
+
 fn rt_off() -> bool {
-    static OFF: OnceLock<bool> = OnceLock::new();
-    *OFF.get_or_init(|| {
-        std::env::var("LARP_RT").is_ok_and(|v| v.trim().eq_ignore_ascii_case("off"))
-    })
+    rt_mode() == 1
 }
 
 /// [`Ready`], made at the first ask (from a builder hook, the prebuild's or the structure

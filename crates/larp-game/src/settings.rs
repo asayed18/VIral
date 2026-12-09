@@ -33,6 +33,9 @@ pub enum Target {
     /// The driver's low latency mode (`larp_gpu::reflex`): 0 off, 1 on,
     /// 2 on with boost.
     Reflex,
+    /// Host ray tracing (`larp_gpu::rt`): 0 auto (on where the device has
+    /// tier 1.1+), 1 off.
+    RayTracing,
     /// What answers the title's upscaler (`larp_gpu::dlss`): 0 the
     /// title's own, 1 DLSS, 2 FSR.
     Upscaler,
@@ -70,6 +73,7 @@ impl Target {
             Target::Sharpening => Some("off"),
             Target::Exposure => Some("0.0 EV"),
             Target::Reflex => Some("on"),
+            Target::RayTracing => Some("auto"),
             Target::FrameGeneration => Some("off"),
             Target::FrameGenerator => Some("DLSS where the card has it, else FSR"),
             Target::TextureDetail => Some("full"),
@@ -84,6 +88,7 @@ impl Target {
             Target::Field { .. } | Target::OutputSize { .. } => true,
             Target::UpscalerScale
             | Target::Reflex
+            | Target::RayTracing
             | Target::Upscaler
             | Target::Sharpening
             | Target::Exposure
@@ -353,6 +358,16 @@ pub const SETTINGS: &[Setting] = &[
         choices: &[c("off", 0.0), c("on", 1.0), c("boost", 2.0)],
         when: When::Now,
         env: Some("LARP_REFLEX"),
+    },
+    Setting {
+        key: "ray_tracing",
+        page: Page::Picture,
+        label: "Ray tracing",
+        about: "The layer's host ray tracing (structures and ray queries for the title's effects): auto uses it where the card has tier 1.1+, off builds no structures and drops the ray-query dispatches. Takes effect at once; turning it back on builds structures at the next use.",
+        target: Target::RayTracing,
+        choices: &[c("auto", 0.0), c("off", 1.0)],
+        when: When::Now,
+        env: Some("LARP_RT"),
     },
     Setting {
         key: "texture_detail",
