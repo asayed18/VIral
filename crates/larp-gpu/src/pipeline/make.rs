@@ -347,22 +347,34 @@ pub(crate) fn ready(p: &Arc<Pending>) -> Option<&HostPipeline> {
     p.made.get()?.as_ref()
 }
 
+/// The per-frame wait budget where `LARP_PIPELINE_WAIT_MS` is not set.
+const DEFAULT_WAIT_BUDGET: Duration = Duration::from_millis(8);
+
+/// The wait budget a raw `LARP_PIPELINE_WAIT_MS` value gives: unset, the
+/// default ([`DEFAULT_WAIT_BUDGET`]); a number, that many milliseconds;
+/// 0 (and a value that is no number), no budget: the default wait path,
+/// as before there was a budget at all. An explicit value, 0 included,
+/// always wins over the default.
 fn parse_wait_budget(raw: Option<&str>) -> Option<Duration> {
-    let ms = raw?.trim().parse::<u64>().ok()?;
+    let Some(raw) = raw else { return Some(DEFAULT_WAIT_BUDGET) };
+    let ms = raw.trim().parse::<u64>().ok()?;
     (ms > 0).then(|| Duration::from_millis(ms))
 }
 
-/// Opt-in per-frame wait budget (`LARP_PIPELINE_WAIT_MS=<ms>`) for
-/// non-lasting graphics pipelines. Unset or 0 keeps the default wait path.
+/// Per-frame wait budget for non-lasting graphics pipelines: 8 ms by
+/// default (`LARP_PIPELINE_WAIT_MS=<ms>` overrides it; 0 disables it).
 fn pipeline_wait_budget() -> Option<Duration> {
     static BUDGET: OnceLock<Option<Duration>> = OnceLock::new();
     *BUDGET.get_or_init(|| {
         let budget = parse_wait_budget(std::env::var("LARP_PIPELINE_WAIT_MS").ok().as_deref());
-        if let Some(d) = budget {
-            tracing::info!(
+        match budget {
+            Some(d) => tracing::info!(
                 budget_ms = d.as_millis() as u64,
-                "pipelines: graphics pipelines use opt-in per-frame wait budget (LARP_PIPELINE_WAIT_MS)"
-            );
+                "pipelines: graphics pipelines use a per-frame wait budget (LARP_PIPELINE_WAIT_MS; 8 ms unless set, 0 disables)"
+            ),
+            None => tracing::info!(
+                "pipelines: no per-frame wait budget for graphics pipelines (LARP_PIPELINE_WAIT_MS=0 or not a number)"
+            ),
         }
         budget
     })
@@ -1362,7 +1374,9 @@ mod tests {
 
     #[test]
     fn parse_wait_budget_handles_opt_in_values() {
-        assert_eq!(parse_wait_budget(None), None);
+        // Unset: the default budget. Set: that value wins, 0 included
+        // (no budget, the old unbounded wait); not a number: no budget.
+        assert_eq!(parse_wait_budget(None), Some(DEFAULT_WAIT_BUDGET));
         assert_eq!(parse_wait_budget(Some("")), None);
         assert_eq!(parse_wait_budget(Some("0")), None);
         assert_eq!(parse_wait_budget(Some(" 0 ")), None);

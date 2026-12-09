@@ -43,6 +43,7 @@
 //! After the arrays are moved, a step that fails leaves the title's count
 //! at five: the moved arrays alone change nothing it does.
 
+use std::cell::Cell;
 use std::sync::OnceLock;
 use std::sync::atomic::{AtomicUsize, Ordering};
 
@@ -109,15 +110,33 @@ impl Live {
 /// title clears a record it allocates, and so are they then.
 static TRACK: std::sync::RwLock<Option<std::collections::HashMap<usize, &'static [std::sync::atomic::AtomicU64; 6]>>> = std::sync::RwLock::new(None);
 
+thread_local! {
+    /// The last record this thread named, and its cells' address: accesses
+    /// cluster on one record at a time, and a record's cells are never
+    /// taken away ([`TRACK`]), so the address stays valid for the process.
+    static TRACK_LAST: Cell<(usize, usize)> = const { Cell::new((0, 0)) };
+    /// The last shadow view this thread named and its address, as above:
+    /// views are likewise never taken away.
+    static VIEW_LAST: Cell<((usize, usize, usize), usize)> = const { Cell::new(((0, 0, 0), 0)) };
+}
+
 /// Where record `entry` keeps pointer `kind` (0, 1) of queue slot `slot`
 /// (5 to 7).
 extern "C" fn track_cell(entry: usize, slot: usize, kind: usize) -> *const std::sync::atomic::AtomicU64 {
     let at = ((slot - BUILT) * 2 + kind).min(5);
+    let (known_entry, known_cells) = TRACK_LAST.get();
+    if known_entry == entry && known_cells != 0 {
+        // SAFETY: the cached cells are the leaked cells of `entry` ([`TRACK`]),
+        // never taken away; `at` is within their six.
+        return unsafe { (known_cells as *const std::sync::atomic::AtomicU64).add(at) };
+    }
     if let Some(cells) = TRACK.read().unwrap_or_else(|e| e.into_inner()).as_ref().and_then(|map| map.get(&entry)) {
+        TRACK_LAST.set((entry, cells.as_ptr() as usize));
         return &cells[at];
     }
     let mut map = TRACK.write().unwrap_or_else(|e| e.into_inner());
     let cells = *map.get_or_insert_with(Default::default).entry(entry).or_insert_with(|| Box::leak(Box::new([const { std::sync::atomic::AtomicU64::new(0) }; 6])));
+    TRACK_LAST.set((entry, cells.as_ptr() as usize));
     &cells[at]
 }
 
@@ -147,11 +166,18 @@ static SHADOW_VIEWS: std::sync::RwLock<Option<std::collections::HashMap<(usize, 
 /// again at every use so that it follows the title's making the views anew.
 extern "C" fn shadow_view(row: usize, scaled: usize, index: usize) -> usize {
     let key = (row, scaled >> 4, index);
-    let known = SHADOW_VIEWS.read().unwrap_or_else(|e| e.into_inner()).as_ref().and_then(|map| map.get(&key).copied());
-    let view = known.unwrap_or_else(|| {
-        let mut map = SHADOW_VIEWS.write().unwrap_or_else(|e| e.into_inner());
-        *map.get_or_insert_with(Default::default).entry(key).or_insert_with(|| Box::leak(Box::new(View([0; 32]))) as *mut View as usize)
-    });
+    let (known_key, known_view) = VIEW_LAST.get();
+    let view = if known_key == key && known_view != 0 {
+        known_view
+    } else {
+        let known = SHADOW_VIEWS.read().unwrap_or_else(|e| e.into_inner()).as_ref().and_then(|map| map.get(&key).copied());
+        let view = known.unwrap_or_else(|| {
+            let mut map = SHADOW_VIEWS.write().unwrap_or_else(|e| e.into_inner());
+            *map.get_or_insert_with(Default::default).entry(key).or_insert_with(|| Box::leak(Box::new(View([0; 32]))) as *mut View as usize)
+        });
+        VIEW_LAST.set((key, view));
+        view
+    };
     unsafe {
         let first = *((*(row as *const usize) + index * 8) as *const usize);
         std::ptr::copy_nonoverlapping(first as *const u8, view as *mut u8, 32);

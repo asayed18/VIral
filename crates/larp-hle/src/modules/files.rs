@@ -571,6 +571,15 @@ pub extern "system" fn ReadFile(
     done
 }
 
+thread_local! {
+    /// A calling thread's reused `fread` bounce buffer (1 MiB at most):
+    /// taken out for the call and put back after, so concurrent or nested
+    /// `fread`s on a thread each use their own. Resized, never uninitialised:
+    /// only the bytes the host read are copied on, and a shortfall past a
+    /// previous larger buffer is truncated, not kept.
+    static BESIDE: std::cell::RefCell<Vec<u8>> = const { std::cell::RefCell::new(Vec::new()) };
+}
+
 /// The host CRT reads large requests straight into the caller's buffer
 /// through the kernel, whose write fails on a guarded block instead of
 /// faulting into the guard. So the bytes are read beside, a chunk at a time
@@ -586,7 +595,8 @@ pub extern "C" fn fread(buffer: *mut u8, size: usize, count: usize, stream: File
         return read(buffer, size, count, stream);
     }
     const CHUNK: usize = 1 << 20;
-    let mut beside = vec![0u8; total.min(CHUNK)];
+    let mut beside = BESIDE.with(|slot| std::mem::take(&mut *slot.borrow_mut()));
+    beside.resize(total.min(CHUNK), 0);
     let mut done = 0;
     while done < total {
         let want = (total - done).min(CHUNK);
@@ -605,6 +615,7 @@ pub extern "C" fn fread(buffer: *mut u8, size: usize, count: usize, stream: File
             break;
         }
     }
+    BESIDE.with(|slot| *slot.borrow_mut() = beside);
     done / size
 }
 

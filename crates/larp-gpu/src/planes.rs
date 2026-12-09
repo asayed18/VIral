@@ -128,6 +128,11 @@ struct Pass {
     next: AtomicU32,
     root: ID3D12RootSignature,
     made: Mutex<Vec<(i32, bool, Option<ID3D12PipelineState>)>>,
+    /// The view made in each ring slot: the plane's resource pointer
+    /// and its viewed format. A slot holding both makes no new view
+    /// (the view is the same one it already holds); the ring still
+    /// advances the same way, so a slot is reused only as before.
+    views_made: Mutex<Vec<Option<(usize, i32)>>>,
 }
 
 // SAFETY: D3D12 objects are free-threaded.
@@ -219,6 +224,7 @@ impl Pass {
                 next: AtomicU32::new(0),
                 root,
                 made: Mutex::default(),
+                views_made: Mutex::new(vec![None; VIEWS as usize]),
             })
         }
     }
@@ -316,10 +322,25 @@ pub(crate) fn record(
     let cpu = D3D12_CPU_DESCRIPTOR_HANDLE { ptr: pass.cpu + (slot * pass.step) as usize };
     let gpu = D3D12_GPU_DESCRIPTOR_HANDLE { ptr: pass.gpu + u64::from(slot * pass.step) };
     let target = host.rtv(0, Some(back), None);
+    // A slot that already holds this plane's view at this format needs
+    // no new one made in it.
+    let fresh = {
+        use windows::core::Interface;
+        let made = (plane.as_raw() as usize, viewed.0);
+        let mut views_made = pass.views_made.lock().unwrap_or_else(|e| e.into_inner());
+        let held = &mut views_made[slot as usize];
+        let fresh = *held != Some(made);
+        if fresh {
+            *held = Some(made);
+        }
+        fresh
+    };
     // SAFETY: an open list; a slot of our heap; live resources and objects
     // (the pass's own live as long as the process).
     unsafe {
-        host.device.CreateShaderResourceView(plane, Some(&view), cpu);
+        if fresh {
+            host.device.CreateShaderResourceView(plane, Some(&view), cpu);
+        }
         crate::shows::wrote(cpu, Some(plane), "as a pass's view of a plane");
         list.SetDescriptorHeaps(&[Some(pass.views.clone())]);
         list.SetGraphicsRootSignature(&pass.root);

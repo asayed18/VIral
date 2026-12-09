@@ -1379,7 +1379,7 @@ mod host {
 
     use windows_sys::Win32::System::Threading::GetCurrentProcessId;
     use windows_sys::Win32::UI::Input::KeyboardAndMouse::{
-        GetAsyncKeyState, MAPVK_VK_TO_VSC_EX, MapVirtualKeyW,
+        GetAsyncKeyState, GetKeyboardState, MAPVK_VK_TO_VSC_EX, MapVirtualKeyW,
     };
     use windows_sys::Win32::UI::Input::XboxController::{
         XINPUT_GAMEPAD, XINPUT_GAMEPAD_A, XINPUT_GAMEPAD_B, XINPUT_GAMEPAD_BACK,
@@ -1542,29 +1542,55 @@ mod host {
         }
     }
 
-    /// Keys held down while our process has focus, none without it.
+    thread_local! {
+        /// Reused `GetKeyboardState` buffer. Per-thread: `keys` runs on the
+        /// poll thread (`Hub::start`'s loop; the one first poll there on its
+        /// caller's), and the snapshot it fills is that thread's input state,
+        /// so no thread's buffer may be shared with another's.
+        static KEY_STATE: std::cell::Cell<[u8; 256]> = const { std::cell::Cell::new([0; 256]) };
+    }
+
+    /// Keys held down while our process has focus, none without it. One
+    /// `GetKeyboardState` per poll (bit 0x80: down), not a `GetAsyncKeyState`
+    /// per key; that answer is kept only for a refusal, where it says the
+    /// same down bits the slow way.
     pub(super) fn keys() -> Vec<KeyState> {
         let mut down = Vec::new();
         if focused() {
             // Left/right modifier keys only, as devices report them; no
-            // mouse buttons (below 0x08).
-            let held: Vec<u8> = (0x08..=0xFE_u8)
-                .filter(|vk| !(0x10..=0x12).contains(vk) && !down.contains(vk))
-                // SAFETY: plain queries.
-                .filter(|&vk| unsafe { GetAsyncKeyState(i32::from(vk)) } < 0)
-                .collect();
-            down.extend(held);
+            // mouse buttons (below 0x08). The generic modifiers
+            // (0x10..=0x12) are skipped, as before.
+            let key = |down: &mut Vec<KeyState>, vk: u8| {
+                down.push(KeyState {
+                    // SAFETY: plain query.
+                    scan_code: unsafe { MapVirtualKeyW(u32::from(vk), MAPVK_VK_TO_VSC_EX) },
+                    virtual_key: vk,
+                    // shortcut: no characters (code point 0);
+                    // the title reads scan codes and virtual keys only.
+                    ..Default::default()
+                });
+            };
+            KEY_STATE.with(|slot| {
+                let mut state = slot.replace([0; 256]);
+                // SAFETY: room for its 256 bytes.
+                if unsafe { GetKeyboardState(state.as_mut_ptr()) } != 0 {
+                    for vk in 0x08..=0xFE_u8 {
+                        if !(0x10..=0x12).contains(&vk) && state[usize::from(vk)] & 0x80 != 0 {
+                            key(&mut down, vk);
+                        }
+                    }
+                } else {
+                    for vk in 0x08..=0xFE_u8 {
+                        // SAFETY: plain queries.
+                        if !(0x10..=0x12).contains(&vk) && unsafe { GetAsyncKeyState(i32::from(vk)) } < 0 {
+                            key(&mut down, vk);
+                        }
+                    }
+                }
+                slot.set(state);
+            });
         }
-        down.into_iter()
-            .map(|vk| KeyState {
-                // SAFETY: plain query.
-                scan_code: unsafe { MapVirtualKeyW(u32::from(vk), MAPVK_VK_TO_VSC_EX) },
-                virtual_key: vk,
-                // shortcut: no characters (code point 0);
-                // the title reads scan codes and virtual keys only.
-                ..Default::default()
-            })
-            .collect()
+        down
     }
 
     /// The foreground window is one of ours (the title's or our fallback).

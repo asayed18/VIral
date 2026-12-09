@@ -680,8 +680,10 @@ impl Xma {
         wake_decoder();
     }
 
-    /// Fills every enabled context's output as far as it has room.
-    fn pump(&self) {
+    /// Fills every enabled context's output as far as it has room. Returns
+    /// the enabled voices pumped: none means the decoder thread may park
+    /// until the next enable unparks it (see `wake_decoder`).
+    fn pump(&self) -> usize {
         let start = Instant::now();
         let mut active = 0;
         for index in 0..self.voices.len() as u32 {
@@ -696,6 +698,7 @@ impl Xma {
         if took.as_millis() >= 4 {
             tracing::debug!(active, ms = took.as_millis(), "slow XMA decoding pass");
         }
+        active
     }
 }
 
@@ -951,9 +954,20 @@ fn wake_decoder() {
                     loop {
                         #[cfg(feature = "diagnostics")]
                         voice_log(&xma());
-                        xma().pump();
-                        // A 256-byte output block lasts 2.7 ms at 48 kHz mono.
-                        std::thread::park_timeout(std::time::Duration::from_millis(2));
+                        let active = xma().pump();
+                        // A 256-byte output block lasts 2.7 ms at 48 kHz mono,
+                        // and while a voice is enabled the title refills its
+                        // input by writing the context words (`decode` reads
+                        // them), with no call here to wake this thread: poll
+                        // at that period (`wake_decoder`'s unpark still cuts
+                        // a wait short). With no voice enabled there is
+                        // nothing to notice until an enable, which unparks:
+                        // park until then instead of waking 500 times a second.
+                        if active == 0 {
+                            std::thread::park();
+                        } else {
+                            std::thread::park_timeout(std::time::Duration::from_millis(2));
+                        }
                     }
                 })
                 .map_or_else(|_| std::thread::current(), |h| h.thread().clone())

@@ -65,6 +65,9 @@ opt-level = 2
 
 [profile.release]
 debug = "line-tables-only"
+# One codegen unit: slower builds, better inlining/optimization of the
+# release code (the diag and tracy profiles inherit release).
+codegen-units = 1
 # Across crates: every title call enters `larp-hle` and crosses into
 # `larp-gpu`, and without this nothing is inlined over that line.
 lto = "thin"

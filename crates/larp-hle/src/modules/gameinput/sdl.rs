@@ -42,7 +42,11 @@ use super::{
 /// The thread's period. XInput is read at each poll (`super::POLL`, 8 ms);
 /// a snapshot is at most this much older than SDL's state when a poll
 /// reads it.
-const TICK: Duration = Duration::from_millis(1);
+const TICK: Duration = Duration::from_millis(4);
+/// Ticks between [`Thread::plug`]s: 250 at [`TICK`] is about a second, so
+/// a pad plugged or unplugged shows within about a second (the first tick
+/// plugs at once), while the pad list is not rebuilt every tick.
+const PLUG_EVERY: u64 = 250;
 /// How long the hub's start waits for SDL to start before it gives up on it.
 const START_WAIT: Duration = Duration::from_secs(10);
 /// SDL runs a rumble for a duration; the title, as XInput, sets a speed
@@ -174,20 +178,21 @@ impl Api {
         unsafe { text((self.get_error)()) }
     }
 
-    /// The pads SDL lists now, in the order they connected; `None` when SDL
-    /// fails to say.
-    fn gamepads(&self) -> Option<Vec<u32>> {
+    /// The pads SDL lists now, in the order they connected, copied into the
+    /// caller's reused buffer; `false` when SDL fails to say.
+    fn gamepads_into(&self, ids: &mut Vec<u32>) -> bool {
         let mut count = 0;
         // SAFETY: room for the count.
         let list = unsafe { (self.get_gamepads)(&mut count) };
         if list.is_null() {
-            return None;
+            return false;
         }
+        ids.clear();
         // SAFETY: SDL's array of `count` ids, freed with SDL_free.
-        let ids = unsafe { std::slice::from_raw_parts(list, count.max(0) as usize) }.to_vec();
+        ids.extend_from_slice(unsafe { std::slice::from_raw_parts(list, count.max(0) as usize) });
         // SAFETY: as above.
         unsafe { (self.free)(list.cast()) };
-        Some(ids)
+        true
     }
 }
 
@@ -387,6 +392,10 @@ struct Thread<'a> {
     changes: [u32; PADS],
     /// Pads SDL did not open, not tried again while it lists them.
     refused: Vec<u32>,
+    /// Ticks since the thread started (the first tick plugs at once).
+    ticks: u64,
+    /// The pad ids SDL last listed, reused tick to tick.
+    ids: Vec<u32>,
     /// SDL refused a rumble (said once).
     rumble_refused: bool,
 }
@@ -407,6 +416,8 @@ fn run(ready: SyncSender<Result<String, String>>, shared: &Shared) {
         pads: [const { None }; PADS],
         changes: [0; PADS],
         refused: Vec::new(),
+        ticks: 0,
+        ids: Vec::new(),
         rumble_refused: false,
     };
     // The first poll sees the pads there are.
@@ -426,22 +437,29 @@ impl Thread<'_> {
         pump();
         // SAFETY: SDL's call, on its thread.
         unsafe { (self.api.update_gamepads)() };
-        self.plug();
+        let first = self.ticks == 0;
+        self.ticks += 1;
+        if first || self.ticks % PLUG_EVERY == 0 {
+            self.plug();
+        }
         self.read();
         self.rumble();
     }
 
-    /// Closes the pads that went, opens those that came.
+    /// Closes the pads that went, opens those that came. Run on the first
+    /// tick and every [`PLUG_EVERY`]th after, not every tick: the list
+    /// costs an SDL call and a scan, and a second of connect latency is
+    /// enough (a pad that went in between is closed by the next plug).
     fn plug(&mut self) {
-        let Some(listed) = self.api.gamepads() else {
+        if !self.api.gamepads_into(&mut self.ids) {
             return;
-        };
+        }
         for slot in 0..PADS {
             let Some(pad) = &self.pads[slot] else {
                 continue;
             };
             // SAFETY: an open gamepad.
-            if listed.contains(&pad.id) && unsafe { (self.api.gamepad_connected)(pad.gamepad) } {
+            if self.ids.contains(&pad.id) && unsafe { (self.api.gamepad_connected)(pad.gamepad) } {
                 continue;
             }
             tracing::info!(slot, "host pads: disconnected: {}", pad.name);
@@ -450,8 +468,9 @@ impl Thread<'_> {
             self.pads[slot] = None;
             lock(&self.shared.pads)[slot] = None;
         }
-        self.refused.retain(|id| listed.contains(id));
-        for id in listed {
+        self.refused.retain(|id| self.ids.contains(id));
+        for at in 0..self.ids.len() {
+            let id = self.ids[at];
             if self.refused.contains(&id) || self.pads.iter().flatten().any(|p| p.id == id) {
                 continue;
             }

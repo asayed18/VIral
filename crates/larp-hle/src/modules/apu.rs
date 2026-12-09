@@ -318,8 +318,8 @@ pub extern "system" fn XApuEnqueueCommand(
             // SAFETY: a process command is this struct.
             let command = unsafe { command.cast::<Process>().read_unaligned() };
             match slot {
-                Some(Stream { decoder: Some(d), converter: None, .. }) => {
-                    process(d, connection.options, &command, &mut result);
+                Some(Stream { decoder: Some(d), converter: None, pcm, .. }) => {
+                    process(d, pcm, connection.options, &command, &mut result);
                 }
                 Some(s) => s.convert(connection, &command, &mut result),
                 None => result.error = INVALID_STREAM,
@@ -384,6 +384,10 @@ fn report(id: &CommandId, process: u32, result: &ApuResult) {
 struct Stream {
     decoder: Option<OpusDecoder>,
     converter: Option<Converter>,
+    /// Reused decode scratch (`MAX_FRAMES * channels`, decoding streams
+    /// only): a packet's decode writes it wholesale, so it is sized once
+    /// at activation and never zeroed per packet.
+    pcm: Vec<f32>,
 }
 
 impl Stream {
@@ -397,7 +401,8 @@ impl Stream {
             _ => Some(OpusDecoder::new(48_000, channels).ok()?),
         };
         let converter = (process != DECODE_OPUS).then(|| Converter::new(channels, start_pitch));
-        Some(Stream { decoder, converter })
+        let pcm = if decoder.is_some() { vec![0f32; MAX_FRAMES * channels] } else { Vec::new() };
+        Some(Stream { decoder, converter, pcm })
     }
 
     /// Back to as activated: the decoder and the converter, or with
@@ -432,31 +437,40 @@ impl Stream {
         }
         // SAFETY: the title's input in its connection memory.
         let bytes = unsafe { std::slice::from_raw_parts(input, input_length as usize) };
-        let frames: Vec<f32> = match &mut self.decoder {
-            Some(decoder) => {
-                let mut pcm = vec![0f32; MAX_FRAMES * channels];
-                let Ok(decoded) = decoder.decode(bytes, MAX_FRAMES, &mut pcm) else {
-                    result.error = BAD_PACKET;
-                    return;
-                };
-                let first = (command.first_frame as usize).min(decoded);
-                let count = (decoded - first).min(command.frame_count as usize);
-                pcm[first * channels..(first + count) * channels].to_vec()
-            }
-            None => {
-                let samples: Vec<f32> = bytes.as_chunks::<4>().0.iter().map(|b| f32::from_le_bytes(*b)).collect();
-                let count = samples.len() / channels;
-                if connection.options & DEINTERLEAVED_INPUT != 0 && channels == 2 {
-                    (0..count).flat_map(|i| [samples[i], samples[count + i]]).collect()
-                } else {
-                    samples[..count * channels].to_vec()
-                }
-            }
-        };
         let unconverted_before = converter.input.len() / channels;
-        converter.input.extend_from_slice(&frames);
+        // Fed straight into the converter: decode into the stream's reused
+        // scratch (no per-packet alloc+zero, no sub-slice copy), float PCM
+        // read in place off the title's bytes (no collected samples).
+        let fed = if let Some(decoder) = &mut self.decoder {
+            if self.pcm.len() < MAX_FRAMES * channels {
+                self.pcm.resize(MAX_FRAMES * channels, 0.0);
+            }
+            let Ok(decoded) = decoder.decode(bytes, MAX_FRAMES, &mut self.pcm) else {
+                result.error = BAD_PACKET;
+                return;
+            };
+            let first = (command.first_frame as usize).min(decoded);
+            let count = (decoded - first).min(command.frame_count as usize);
+            converter.input.extend_from_slice(&self.pcm[first * channels..(first + count) * channels]);
+            count
+        } else {
+            let count = bytes.len() / 4 / channels;
+            if connection.options & DEINTERLEAVED_INPUT != 0 && channels == 2 {
+                for i in 0..count {
+                    // Sample `at` is within `bytes`: `count` whole frames are.
+                    let sample = |at: usize| f32::from_le_bytes(bytes[at * 4..at * 4 + 4].try_into().unwrap());
+                    converter.input.push(sample(i));
+                    converter.input.push(sample(count + i));
+                }
+            } else {
+                converter
+                    .input
+                    .extend(bytes[..count * channels * 4].as_chunks::<4>().0.iter().map(|b| f32::from_le_bytes(*b)));
+            }
+            count
+        };
         let used = converter.run(command.target_pitch, command.pitch_ramp);
-        let used_here = used.min(unconverted_before + frames.len() / channels);
+        let used_here = used.min(unconverted_before + fed);
 
         let chunk = connection.chunk;
         let deinterleaved = connection.options & DEINTERLEAVED_OUTPUT != 0 && channels == 2;
@@ -466,18 +480,22 @@ impl Stream {
         // Room: a deinterleaved output has its second channel at `chunk`.
         let room = output_length as usize / 4;
         give = give.min(if deinterleaved { room.saturating_sub(chunk).min(chunk) } else { room / channels });
-        let out: Vec<f32> = converter.output.drain(..give * channels).collect();
         // SAFETY: inside the title's output buffer of `output_length` bytes
         // (checked against `room` above), written as bytes: it need not be
-        // aligned.
+        // aligned. Drained straight to the output, no collected copy.
         let write = |at: usize, v: f32| unsafe { output.add(at * 4).cast::<[u8; 4]>().write_unaligned(v.to_le_bytes()) };
-        for i in 0..give {
+        {
+            let mut out = converter.output.drain(..give * channels);
             if deinterleaved {
-                write(i, out[2 * i]);
-                write(chunk + i, out[2 * i + 1]);
+                for i in 0..give {
+                    let left = out.next().unwrap_or(0.0);
+                    let right = out.next().unwrap_or(0.0);
+                    write(i, left);
+                    write(chunk + i, right);
+                }
             } else {
-                for c in 0..channels {
-                    write(i * channels + c, out[i * channels + c]);
+                for (at, sample) in (&mut out).enumerate() {
+                    write(at, sample);
                 }
             }
         }
@@ -597,7 +615,13 @@ fn opus_log(connection: *const Connection, stream: usize, frames: Option<u32>) {
 
 /// Decodes one packet into the command's output buffer, keeping the frames
 /// from `first_frame` on, at most `frame_count` of them.
-fn process(decoder: &mut OpusDecoder, options: u32, command: &Process, result: &mut ApuResult) {
+fn process(
+    decoder: &mut OpusDecoder,
+    scratch: &mut Vec<f32>,
+    options: u32,
+    command: &Process,
+    result: &mut ApuResult,
+) {
     let channels = decoder.channels();
     let (input, input_length) = (command.input, command.input_length);
     let (output, output_length) = (command.output, command.output_length);
@@ -610,8 +634,12 @@ fn process(decoder: &mut OpusDecoder, options: u32, command: &Process, result: &
     }
     // SAFETY: the title's packet in its connection memory.
     let packet = unsafe { std::slice::from_raw_parts(input, input_length as usize) };
-    let mut pcm = vec![0f32; MAX_FRAMES * channels];
-    let decoded = match decoder.decode(packet, MAX_FRAMES, &mut pcm) {
+    // The stream's reused scratch, sized at activation (`Stream::new`);
+    // the decode writes the frames it returns, so no per-packet zeroing.
+    if scratch.len() < MAX_FRAMES * channels {
+        scratch.resize(MAX_FRAMES * channels, 0.0);
+    }
+    let decoded = match decoder.decode(packet, MAX_FRAMES, scratch) {
         Ok(n) => n,
         Err(_) => {
             result.error = BAD_PACKET;
@@ -622,7 +650,7 @@ fn process(decoder: &mut OpusDecoder, options: u32, command: &Process, result: &
     let frames = (decoded - first)
         .min(command.frame_count as usize)
         .min(output_length as usize / (4 * channels));
-    let kept = &pcm[first * channels..(first + frames) * channels];
+    let kept = &scratch[first * channels..(first + frames) * channels];
     let bytes = frames * channels * 4;
     if bytes > 0 {
         // SAFETY: `output` is non-null and holds at least `bytes <= output_length` bytes;

@@ -160,15 +160,33 @@ fn localize_start_reason(why: &str) -> &str {
     larp_core::i18n::text(key)
 }
 
+/// The baseline a first-run file writes instead of `default` for one key:
+/// the output size and the upscaler mode this layer is tuned for. Only a
+/// file written because there was none gets these; an existing file's
+/// values are never rewritten by defaults. (`upscaler_mode`'s layer
+/// default already is `performance`; written out, the baseline is in the
+/// file in so many words. `resolution` would otherwise leave the title's
+/// saved size.)
+fn first_run_baseline(key: &str) -> Option<&'static str> {
+    match key {
+        "resolution" => Some("1920x1080"),
+        "upscaler_mode" => Some("performance"),
+        _ => None,
+    }
+}
+
 /// The file as it is written when there is none: every option at its
-/// default, which leaves the title's own values.
+/// default, which leaves the title's own values, except the first-run
+/// baselines ([`first_run_baseline`]).
 pub(super) fn default_text() -> String {
     let mut out = String::from(
         "; The compatibility layer's settings for this title: the title's graphics settings, which the
 ; console build has no menu for, and the layer's own options.
 ;
 ; `default` leaves the title's own value (the layer's, for one of the layer's options): with every key at
-; default this file changes nothing. The menu over the game (F10) shows the same options and writes
+; default this file changes nothing, except `resolution` and `upscaler_mode`, which a first run writes at
+; their baselines (1920x1080, performance). Change them freely; an existing file is never rewritten by
+; defaults. The menu over the game (F10) shows the same options and writes
 ; each change here at once, keeping these comments. An environment variable that sets the same thing
 ; (each option's comment names it) wins over this file. Unknown keys and values not listed are
 ; reported in the log and ignored.
@@ -192,8 +210,39 @@ pub(super) fn default_text() -> String {
                 tail.push_str(&format!(" {var} wins over it."));
             }
             out.push_str(&format!("; {tail}\n"));
-            out.push_str(&format!("{} = default\n", s.key));
+            out.push_str(&format!("{} = {}\n", s.key, first_run_baseline(s.key).unwrap_or("default")));
         }
     }
     out
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn first_run_file_has_the_baselines_and_nothing_else_set() {
+        let text = default_text();
+        assert!(text.contains("resolution = 1920x1080\n"), "resolution baseline:\n{text}");
+        assert!(text.contains("upscaler_mode = performance\n"), "upscaler_mode baseline:\n{text}");
+        assert!(!text.contains("resolution = default"), "resolution not at default:\n{text}");
+        assert!(!text.contains("upscaler_mode = default"), "upscaler_mode not at default:\n{text}");
+        for s in SETTINGS {
+            if matches!(s.key, "resolution" | "upscaler_mode") {
+                // The baseline must be a value the option actually takes.
+                let want = first_run_baseline(s.key).expect("a baseline");
+                assert!(
+                    s.choices.iter().any(|c| c.text == want),
+                    "{} = {want} is not one of its choices",
+                    s.key
+                );
+            } else {
+                assert!(
+                    text.contains(&format!("{} = default\n", s.key)),
+                    "{} stays at default",
+                    s.key
+                );
+            }
+        }
+    }
 }

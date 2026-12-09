@@ -3435,6 +3435,11 @@ impl State {
         let changes = crate::descriptor::stage::changes_in(picks.seq, seq);
         let entries = crate::descriptor::ended_in(picks.ended, ended);
         let mut slots = host.buffer_changes();
+        // Slots the title wrote or freed since the last pass, sorted for
+        // the look below: a copy one of them now picks is refreshed at
+        // this pass even when unwatched and not due (see the refresh).
+        let mut written_slots = slots.clone();
+        written_slots.sort_unstable();
         let mut why = [0u64; 5];
         let all = match (picks.passes, changes, entries) {
             (1.., Some(changes), Some(entries)) => {
@@ -3502,6 +3507,10 @@ impl State {
         // it is named below.
         static GONE: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
         let mut alive = !GONE.load(Ordering::Relaxed) && crate::descriptor::host::device_removed().is_none();
+        // Host copies (by `Shadow::id`) a look at this pass changed what
+        // they are picked for, or that a slot the title wrote now picks:
+        // refreshed at this pass even when unwatched and not due.
+        let mut changed_copies: std::collections::HashSet<usize> = Default::default();
         for (n, &index) in slots.iter().enumerate() {
             let _before = picks.take(index);
             // For a slot of the sweep's share: whether the title wrote it
@@ -3586,6 +3595,36 @@ impl State {
                     }
                 }
             }
+            // A slot written by the title, or one whose picked copy, range,
+            // watched memory or view entry changed under this look: the
+            // copy it picked (and the one it dropped) is refreshed at this
+            // pass, due or not. Bytes rewritten under an unchanged view
+            // with no slot write leave no signal here; the stagger at the
+            // refresh bounds how long they wait.
+            let differs = match (&_before, &now) {
+                (None, Some(_)) | (Some(_), None) => true,
+                (Some(was), Some(picked)) => {
+                    was.entry != picked.entry
+                        || was.watch != picked.watch
+                        || match (&was.copy, &picked.copy) {
+                            (Some(a), Some(b)) => !std::sync::Arc::ptr_eq(&a.0, &b.0) || a.1 != b.1 || a.2 != b.2,
+                            (a, b) => a.is_some() != b.is_some(),
+                        }
+                }
+                (None, None) => false,
+            };
+            if differs || written_slots.binary_search(&index).is_ok() {
+                if let Some(picked) = &_before
+                    && let Some((shadow, _, _)) = &picked.copy
+                {
+                    changed_copies.insert(shadow.id() as usize);
+                }
+                if let Some(picked) = &now
+                    && let Some((shadow, _, _)) = &picked.copy
+                {
+                    changed_copies.insert(shadow.id() as usize);
+                }
+            }
             if let Some(now) = now {
                 picks.put(index, now);
             }
@@ -3599,29 +3638,64 @@ impl State {
             .collect();
         drop(kept);
         let bytes: u64 = spans.iter().map(|s| s.2 - s.1).sum();
-        // Memory that is not write-watched is copied whole by every refresh.
-        // It was once refreshed only every 120 frames (unmapped pages read
-        // one by one cost 14 GB a frame in one run, before they were
-        // remembered): streamed geometry then drew from stale buffers, and
-        // the garbage ended runs (the card stopped answering 14-90 frames
-        // into the opening cutscene; with every frame it ran on). The pass
-        // costs some 30 ms a frame this way.
-        static WHOLE: std::sync::Mutex<Option<crate::host::FastMap<usize, u64>>> = std::sync::Mutex::new(None);
+        // Memory that is not write-watched has no journal to ask, so a
+        // refresh copies its whole span. It was once refreshed only every
+        // 120 frames (unmapped pages read one by one cost 14 GB a frame
+        // in one run, before they were remembered): streamed geometry
+        // then drew from stale buffers, and the garbage ended runs (the
+        // card stopped answering 14-90 frames into the opening cutscene;
+        // with every frame it ran on). The pass costs some 30 ms a frame
+        // copying whole every frame.
+        //
+        // Unwatched spans are now staggered over `every` frames, phased
+        // by the copy's number so the spacings stay even as copies come
+        // and go, and a span is refreshed at once when this pass has a
+        // signal for it: its copy was never refreshed here, this pass
+        // changed what a slot picks for it or the title wrote such a
+        // slot (`changed_copies`), or its span changed. Those are the
+        // signals a streamed chunk gives off on its way in -- the slot
+        // is written beside its bytes, views end and are remade, copies
+        // are replaced -- and they are all the pass looks for anyway.
+        // What none of them names (bytes rewritten in place under an
+        // unchanged view, no slot write) has, by construction, no
+        // signal anywhere in this layer: it is picked up at the span's
+        // next phase, at most `every` frames late, against the 120 that
+        // hung the card. Watched spans ask the journal at submission
+        // as before, and copies the GPU owns (`only_held`: the fed
+        // heap, uploaded copies, pieces) are only held by a refresh,
+        // so neither is staggered.
+        // `LARP_HEAP_VIEW_REFRESH`: frames between whole refreshes of
+        // one unwatched span; `every` (or `1`) restores every frame.
+        static EVERY: std::sync::OnceLock<u64> = std::sync::OnceLock::new();
+        let every = *EVERY.get_or_init(|| match std::env::var("LARP_HEAP_VIEW_REFRESH") {
+            Ok(v) if v.trim().eq_ignore_ascii_case("every") => 1,
+            Ok(v) => v.trim().parse().unwrap_or(4).clamp(1, 16),
+            Err(_) => 4,
+        });
+        // Last whole refresh of a copy here, and the span it covered then:
+        // by the copy's number, which no other copy has had (`Shadow::id`),
+        // so a copy made where one let go was has never been refreshed.
+        static WHOLE: std::sync::Mutex<Option<crate::host::FastMap<usize, (u64, u64, u64)>>> =
+            std::sync::Mutex::new(None);
         let mut whole = WHOLE.lock().unwrap_or_else(|e| e.into_inner());
         let whole = whole.get_or_insert_with(Default::default);
         for (shadow, from, to) in &spans {
-            if shadow.unwatched() {
-                // By the copy's number: a copy made where one let go was
-                // (`shadow::let_go_idle`) has never been refreshed.
+            if shadow.unwatched() && !shadow.only_held() {
                 let key = shadow.id() as usize;
-                // At most one whole refresh of it a frame.
-                const EVERY: u64 = 1;
-                match whole.get(&key) {
-                    Some(&last) if frame < last + EVERY => continue,
-                    _ => {
-                        whole.insert(key, frame);
+                let due = match whole.get(&key) {
+                    None => true,
+                    Some(&(last, was_from, was_to)) => {
+                        changed_copies.contains(&key)
+                            || (was_from, was_to) != (*from, *to)
+                            || frame % every == key as u64 % every
+                            || frame < last
+                            || frame >= last + every
                     }
+                };
+                if !due {
+                    continue;
                 }
+                whole.insert(key, (frame, *from, *to));
             }
             shadow.refresh(list, *from, to - from, Ask::sized(Who::HeapViews, to - from));
         }

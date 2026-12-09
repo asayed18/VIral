@@ -303,24 +303,23 @@ fn pager_windows() -> larp_hle::streamed::Windows {
     larp_hle::streamed::Windows { cpu: read(0), size: read(1), gpu: read(2) }
 }
 
-/// The physical chunks of a resource map as the title lays it out: counts
-/// of virtual and physical chunks at +0 and +1, chunks of 24 bytes
-/// `{source, destination, size}` from +16, the physical ones after the
-/// virtual ones; (destination, size) of each.
+/// Each physical chunk of a resource map as the title lays it out, in
+/// order: counts of virtual and physical chunks at +0 and +1 (bytes, so
+/// at most 255 physical ones), chunks of 24 bytes `{source, destination,
+/// size}` from +16, the physical ones after the virtual ones; calls
+/// `each(destination, size)`.
 ///
 /// # Safety
 /// `map` is a resource map the title passed to one of its functions, alive
 /// for the call.
-unsafe fn physical_chunks(map: *const u8) -> Vec<(usize, usize)> {
+unsafe fn each_physical_chunk(map: *const u8, mut each: impl FnMut(usize, usize)) {
     // SAFETY: by the contract, the header and the chunks it counts.
     unsafe {
         let (virtuals, physicals) = (usize::from(map.read()), usize::from(map.add(1).read()));
-        (virtuals..virtuals + physicals)
-            .map(|i| {
-                let chunk = map.add(16 + 24 * i).cast::<u64>();
-                (chunk.add(1).read_unaligned() as usize, chunk.add(2).read_unaligned() as usize)
-            })
-            .collect()
+        for i in virtuals..virtuals + physicals {
+            let chunk = map.add(16 + 24 * i).cast::<u64>();
+            each(chunk.add(1).read_unaligned() as usize, chunk.add(2).read_unaligned() as usize);
+        }
     }
 }
 
@@ -332,9 +331,17 @@ unsafe fn physical_chunks(map: *const u8) -> Vec<(usize, usize)> {
 /// host's. It has no result (what it leaves in the register is the window's
 /// address or its loop's counter).
 extern "system" fn chunks_placed(map: *const u8) {
+    // On the stack: the physical count is a byte (see [`each_physical_chunk`]).
+    let mut chunks = [(0usize, 0usize); 255];
+    let mut n = 0;
     // SAFETY: the map the title passed, alive for this call.
-    let chunks = unsafe { physical_chunks(map) };
-    larp_hle::streamed::placed(pager_windows(), &chunks);
+    unsafe {
+        each_physical_chunk(map, |destination, size| {
+            chunks[n] = (destination, size);
+            n += 1;
+        })
+    };
+    larp_hle::streamed::placed(pager_windows(), &chunks[..n]);
 }
 
 /// In place of `xmem_stream_free_single_chunk_q(address, size,
@@ -365,10 +372,20 @@ extern "system" fn map_released(manager: usize, map: *const u8) -> u64 {
     // SAFETY: as above, two arguments.
     let original: extern "system" fn(usize, *const u8) -> u64 =
         unsafe { std::mem::transmute(RELEASE_MAP.load(Ordering::Acquire)) };
-    // SAFETY: the map the title passed, alive for this call.
-    let (whole, chunks) = unsafe { (map.add(2).cast::<u16>().read_unaligned() != 0, physical_chunks(map)) };
+    // SAFETY: the map the title passed, alive for this call; as in
+    // [`chunks_placed`], the chunks are read into a stack buffer first.
+    let mut chunks = [(0usize, 0usize); 255];
+    let mut n = 0;
+    let whole = unsafe {
+        let whole = map.add(2).cast::<u16>().read_unaligned() != 0;
+        each_physical_chunk(map, |destination, size| {
+            chunks[n] = (destination, size);
+            n += 1;
+        });
+        whole
+    };
     let windows = pager_windows();
-    for (address, size) in chunks {
+    for &(address, size) in &chunks[..n] {
         if address != 0 && (whole || size < 0x801) {
             larp_hle::streamed::released(windows, address, size, larp_hle::streamed::Release::InMap);
         }

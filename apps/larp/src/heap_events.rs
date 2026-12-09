@@ -5,7 +5,7 @@
 //! for the build is `larp_game::hooks::HeapEvents`. What the feed does
 //! with a range is its own.
 
-use std::cell::Cell;
+use std::cell::{Cell, RefCell};
 use std::collections::BTreeMap;
 use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering, fence};
 use std::sync::{Condvar, Mutex, OnceLock, PoisonError};
@@ -234,6 +234,17 @@ const FRAME_HEAP_BUFFERS: [[&str; 3]; 6] = [
     ["frame heap 5, buffer 0", "frame heap 5, buffer 1", "frame heap 5, buffer 2"],
 ];
 
+thread_local! {
+    /// Buffers reused between flips (their contents are copied by the feed,
+    /// never kept): the card buffers [`flip_ranges`] lists.
+    static FLIP_CARDS: RefCell<Vec<(usize, usize)>> = const { RefCell::new(Vec::new()) };
+    /// As [`FLIP_CARDS`]: the flip's named parts.
+    static FLIP_PARTS: RefCell<Vec<heapfeed::Region>> = const { RefCell::new(Vec::new()) };
+    /// The freed pages [`enqueue_pages`] lists, sorted for its membership
+    /// test; taken out and put back, so no borrow is held over a feed call.
+    static FREED: RefCell<Vec<usize>> = const { RefCell::new(Vec::new()) };
+}
+
 /// # Safety
 /// `t` is the table of the image at `image`, whose frame heaps and pool are
 /// laid out.
@@ -254,7 +265,8 @@ unsafe fn flip_ranges(t: &HeapEvents, image: usize) {
             heapfeed::written(start, end - start, Event::Flip);
         }
     }
-    let mut cards = Vec::with_capacity(f.cards.len() * f.buffer_slots);
+    let mut cards = FLIP_CARDS.with(|c| std::mem::take(&mut *c.borrow_mut()));
+    cards.reserve(f.cards.len() * f.buffer_slots);
     for &heap in &f.cards {
         // SAFETY: by the contract, a u32 per heap each and the heap's
         // buffer slots.
@@ -270,9 +282,12 @@ unsafe fn flip_ranges(t: &HeapEvents, image: usize) {
         }
     }
     heapfeed::cards_own(&cards);
+    cards.clear();
+    FLIP_CARDS.with(|c| *c.borrow_mut() = cards);
     // The heap's parts by name, for the check's report: every buffer of
     // frame heaps 1 to 5 and the gpupool region.
-    let mut parts = Vec::with_capacity(FRAME_HEAP_BUFFERS.len() * f.buffer_slots + 1);
+    let mut parts = FLIP_PARTS.with(|p| std::mem::take(&mut *p.borrow_mut()));
+    parts.reserve(FRAME_HEAP_BUFFERS.len() * f.buffer_slots + 1);
     for (heap, names) in FRAME_HEAP_BUFFERS.iter().enumerate().skip(1) {
         // SAFETY: by the contract, as above.
         unsafe {
@@ -292,6 +307,8 @@ unsafe fn flip_ranges(t: &HeapEvents, image: usize) {
         parts.push(heapfeed::Region { name: "the gpupool region", from: pool, to: pool + bytes });
     }
     heapfeed::regions(&parts);
+    parts.clear();
+    FLIP_PARTS.with(|p| *p.borrow_mut() = parts);
     let tp = &t.transient;
     // SAFETY: by the contract.
     let (pool, bytes) = unsafe { (global::<usize>(image + tp.pool_base), global::<u64>(image + tp.pool_size) as usize) };
@@ -431,19 +448,26 @@ static LAST_KEPT: Mutex<BTreeMap<usize, (usize, usize)>> = Mutex::new(BTreeMap::
 /// As [`walk_freed`].
 unsafe fn enqueue_pages(t: &HeapEvents, image: usize, batch: usize, held: Held) {
     let tp = &t.transient;
-    let mut freed = Vec::new();
+    let mut freed = FREED.with(|f| std::mem::take(&mut *f.borrow_mut()));
+    freed.clear();
     // SAFETY: by the contract.
     unsafe {
         walk_freed(t, image, batch, |pool, memory, page| {
             freed.push(memory);
             release_page(pool, memory, page);
         });
+        // Sorted once, so the taken walk's test is a binary search, not a
+        // scan of the freed list per taken page.
+        freed.sort_unstable();
+        freed.dedup();
         walk_pages(t, image, batch, tp.entry_taken_at, tp.page_next_taken_at, |_, memory, page| {
-            if memory != 0 && memory != held.kept && !freed.contains(&memory) {
+            if memory != 0 && memory != held.kept && freed.binary_search(&memory).is_err() {
                 heapfeed::written(memory, page, Event::TransientRetired);
             }
         });
     }
+    freed.clear();
+    FREED.with(|f| *f.borrow_mut() = freed);
     // The page kept at the keep-enqueue before, left since and not released
     // with this batch (its mark is still that cursor).
     if let Some((memory, cursor)) = held.left
@@ -1062,14 +1086,25 @@ extern "system" fn material_textures_rebuilt(material: usize) -> u64 {
 /// time since it was written; a later writer of a stamped handle replaces
 /// it) is final; then the function, which reads the handles again, binds
 /// and stamps them all; then, while a setter of the material is in flight,
-/// the wait for its announcement ([`setters_done`]). The function's stamps
-/// and the load of [`SETTING`] are kept in order by a full fence: a setter
-/// that the load does not see had not entered when the stamps were stored,
-/// so its stamp test finds them and it writes a new instance this bind did
-/// not name; one that published a handle this bind read had entered before
-/// (the title's stores and loads keep their order on x86-64, and the entry
-/// is a locked instruction). Once per draw: a load per named handle when
-/// there is nothing to copy, the fence, and a load of the count.
+/// the wait for its announcement ([`setters_done`]). The fence before the
+/// load of [`SETTING`] is AcqRel — a compiler barrier (the opaque call
+/// already separates the sides for the compiler), and no hardware fence on
+/// x86-64, where none is needed: a setter publishes its new handle only
+/// inside its function, after [`Setting::new`]'s locked fetch-add (a full
+/// barrier on x86-64: a later store cannot become visible before it), and
+/// announces unconditionally at its return ([`material_written`], the
+/// parameter's block), before its count's decrement in `Drop`. So if this
+/// bind read a handle a setter published, that setter's fetch-add was
+/// performed before the function's reads, and therefore before this load
+/// (loads are not reordered on x86-64): the load counts that setter — or
+/// the setter has dropped, its announcement already queued — and the wait
+/// follows. If the load counts no setter, every setter's publish is after
+/// the function's reads, so the bind named the standing handles, each
+/// unstamped one announced above; a setter still in flight then fills an
+/// instance no list of this bind reads. The count's increment happens
+/// under the materials lock after the push, so a counted setter is in the
+/// list [`setters_done`] waits on. Once per draw: a load per named handle
+/// when there is nothing to copy, the fence, and a load of the count.
 extern "system" fn material_binding(material: usize, ctx: usize, descriptor: usize) -> u64 {
     // SAFETY: the function as it was.
     let original: extern "system" fn(usize, usize, usize) -> u64 = unsafe { original(MATERIAL_BIND) };
@@ -1105,7 +1140,7 @@ extern "system" fn material_binding(material: usize, ctx: usize, descriptor: usi
         }
     }
     let result = original(material, ctx, descriptor);
-    fence(Ordering::SeqCst);
+    fence(Ordering::AcqRel);
     if SETTING.load(Ordering::Relaxed) != 0 {
         setters_done(material);
     }

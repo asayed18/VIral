@@ -63,9 +63,10 @@
 //! bits 0-2, one more when the class key is 0x10000000 or above); a count of
 //! `k` levels starts at entry `E - k`. Branch labels are the title's addresses.
 
+use std::cell::RefCell;
 use std::collections::{HashMap, HashSet};
 use std::sync::atomic::{AtomicBool, AtomicU8, AtomicU64, Ordering};
-use std::sync::{LazyLock, Mutex, OnceLock};
+use std::sync::{Arc, LazyLock, Mutex, OnceLock};
 
 use larp_game::hooks::Function;
 use larp_hle::mips::{self as layer, Kind, Range};
@@ -2181,7 +2182,18 @@ unsafe fn loaded_view(texture: usize, handle: u64, title_layout: usize, function
 
 /// The colour ramp's plain images, by handle, from the first sample of a
 /// texture to its release ([`release`]).
-static RAMP_IMAGES: LazyLock<std::sync::RwLock<HashMap<u64, Box<[u8]>>>> = LazyLock::new(Default::default);
+static RAMP_IMAGES: LazyLock<std::sync::RwLock<HashMap<u64, Arc<[u8]>>>> = LazyLock::new(Default::default);
+
+thread_local! {
+    /// The last plain image this thread sampled, by handle: a ramp samples
+    /// one texture many times in a row, so the hit avoids the map's lock
+    /// and hash. The handle carries its generation and the `is_loaded`
+    /// beside it has checked the slot's generation is still that handle's,
+    /// so a handle reused after its release (a new generation) never
+    /// matches; the `Arc` keeps the bytes alive past the map removal at
+    /// the texture's release, until this thread samples another texture.
+    static RAMP_LAST: RefCell<Option<(u64, Arc<[u8]>)>> = const { RefCell::new(None) };
+}
 
 /// The format the colour ramp reads (it leaves any other alone,
 /// 0x14077A770): four bytes a texel.
@@ -2213,8 +2225,13 @@ extern "system" fn ramp_address(memory: u64, resource: u64) -> u64 {
         // SAFETY: `tex_cpu_address_of_q(memory, resource)`.
         return unsafe { t.call2(t.m.calls.cpu_address_of, memory, resource) };
     }
-    if let Some(image) = RAMP_IMAGES.read().unwrap_or_else(|e| e.into_inner()).get(&handle) {
+    if let Some(image) = RAMP_LAST.with(|c| c.borrow().as_ref().filter(|(h, _)| *h == handle).map(|(_, image)| Arc::clone(image))) {
         return image.as_ptr() as u64;
+    }
+    if let Some(image) = RAMP_IMAGES.read().unwrap_or_else(|e| e.into_inner()).get(&handle).cloned() {
+        let ptr = image.as_ptr() as u64;
+        RAMP_LAST.with(|c| *c.borrow_mut() = Some((handle, image)));
+        return ptr;
     }
     let Some(image) = layer::level_image(handle, 0) else {
         warn(Warn::RampTexture, || format!("the colour ramp's texture at handle {handle:#x} has no plain image: not sampled"));
@@ -2226,8 +2243,13 @@ extern "system" fn ramp_address(memory: u64, resource: u64) -> u64 {
     let mut plain = vec![0u8; m.slice as usize].into_boxed_slice();
     // SAFETY: `plain`'s bytes.
     unsafe { lay_out(&image, m, plain.as_mut_ptr(), plain.len(), "the colour ramp") };
-    let mut images = RAMP_IMAGES.write().unwrap_or_else(|e| e.into_inner());
-    images.entry(handle).or_insert(plain).as_ptr() as u64
+    let image = {
+        let mut images = RAMP_IMAGES.write().unwrap_or_else(|e| e.into_inner());
+        Arc::clone(images.entry(handle).or_insert_with(|| Arc::from(plain)))
+    };
+    let ptr = image.as_ptr() as u64;
+    RAMP_LAST.with(|c| *c.borrow_mut() = Some((handle, image)));
+    ptr
 }
 
 /// At the call of `tex_xg_layout_create_q(description block)` in

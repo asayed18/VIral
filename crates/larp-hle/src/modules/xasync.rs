@@ -151,29 +151,61 @@ impl Port {
 
 /// The thread pool behind thread-pool ports: idle workers are reused, and a
 /// new one starts whenever more tasks wait than workers idle, so a callback
-/// that blocks on another never starves it. Workers stay for reuse.
+/// that blocks on another never starves it. The pool is capped at about
+/// twice the core count (a burst beyond that queues instead of spawning a
+/// thread per task), a spawn happens outside the lock (its slot is reserved
+/// under it first), and a worker idle a minute retires, down to one kept
+/// for the next burst.
 struct Pool {
-    /// Queued tasks and the number of idle workers.
-    state: Mutex<(VecDeque<Task>, usize)>,
+    /// Queued tasks, the number of idle workers, and of all workers.
+    state: Mutex<(VecDeque<Task>, usize, usize)>,
     ready: Condvar,
 }
 
 static POOL: Pool = Pool {
-    state: Mutex::new((VecDeque::new(), 0)),
+    state: Mutex::new((VecDeque::new(), 0, 0)),
     ready: Condvar::new(),
 };
 
+/// The most workers the pool keeps: twice the cores, at least two.
+fn pool_cap() -> usize {
+    static CAP: LazyLock<usize> = LazyLock::new(|| {
+        let cores = std::thread::available_parallelism().map_or(2, |n| n.get());
+        (2 * cores).max(2)
+    });
+    *CAP
+}
+
+/// How long a worker waits idle before retiring (down to one, above).
+const IDLE_RETIRE: Duration = Duration::from_secs(60);
+
 impl Pool {
     fn submit(&'static self, task: Task) {
-        let mut state = lock(&self.state);
-        state.0.push_back(task);
-        if state.0.len() > state.1 {
-            std::thread::spawn(move || {
-                larp_tracy::thread_name("xasync: worker");
-                super::placement::title_thread();
-                self.work()
-            });
-        } else {
+        let spawn = {
+            let mut state = lock(&self.state);
+            state.0.push_back(task);
+            if state.0.len() > state.1 && state.2 < pool_cap() {
+                state.2 += 1;
+                true
+            } else {
+                self.ready.notify_one();
+                false
+            }
+        };
+        // Outside the lock: spawning takes the OS's time, and the new
+        // worker finds the queued task when it locks (no wakeup to lose).
+        if spawn
+            && std::thread::Builder::new()
+                .name("xasync: worker".into())
+                .spawn(move || {
+                    larp_tracy::thread_name("xasync: worker");
+                    super::placement::title_thread();
+                    self.work()
+                })
+                .is_err()
+        {
+            let mut state = lock(&self.state);
+            state.2 -= 1;
             self.ready.notify_one();
         }
     }
@@ -183,8 +215,16 @@ impl Pool {
         loop {
             while state.0.is_empty() {
                 state.1 += 1;
-                state = self.ready.wait(state).unwrap_or_else(|e| e.into_inner());
+                let (guard, waited) = self
+                    .ready
+                    .wait_timeout(state, IDLE_RETIRE)
+                    .unwrap_or_else(|e| e.into_inner());
+                state = guard;
                 state.1 -= 1;
+                if waited.timed_out() && state.0.is_empty() && state.2 > 1 {
+                    state.2 -= 1;
+                    return;
+                }
             }
             let task = state.0.pop_front();
             drop(state);

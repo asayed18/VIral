@@ -603,8 +603,15 @@ impl Physical {
 
     /// Where `page` lives, if it has a place yet.
     fn placed(&self, page: usize) -> Option<Slice> {
+        let (section, index) = self.placed_ref(page)?;
+        Some(Slice { section: section.clone(), index })
+    }
+
+    /// Borrowed place of `page` (`placed` without cloning the section's
+    /// `Arc`): the no-clone path for the per-page scans of a mapping.
+    fn placed_ref(&self, page: usize) -> Option<(&Arc<Section>, usize)> {
         let p = self.pages.get(&page)?;
-        Some(Slice { section: p.section.clone(), index: p.place? })
+        Some((&p.section, p.place?))
     }
 
     /// The place that keeps a page mapped at `address` in the order of
@@ -718,6 +725,14 @@ pub extern "system" fn XMemFreePhysicalPages(n: usize, pages: *const usize) -> B
     1
 }
 
+/// The range a mapping change of `[base, base + n * PAGE)` must hold still
+/// (`title_memory_remapping`): the range itself, widened to the neighbours
+/// [`map_joined`] may join when mapping (not when unmapping).
+fn change_range(physical: &Physical, base: usize, n: usize, mapping: bool) -> (usize, usize) {
+    let (from, to) = reach(physical, base, n * PAGE);
+    if mapping { joins(physical, from, to) } else { (from, to) }
+}
+
 /// Maps `n` pages at `address`, in place of what is mapped there; null
 /// `pages` unmaps. Returns `address`, or null if a page or the host fails.
 pub extern "system" fn XMemMapPhysicalPages(
@@ -725,45 +740,83 @@ pub extern "system" fn XMemMapPhysicalPages(
     n: usize,
     pages: *const usize,
 ) -> *mut c_void {
+    map_physical_pages(address, n, pages, true)
+}
+
+/// `XMemMapPhysicalPages`, with its already-shown check skippable: the
+/// scatter has just taken that check of every page under the table (and a
+/// page another thread mapped in between is remapped to the same bytes,
+/// never to wrong ones), so its runs need not it again.
+fn map_physical_pages(
+    address: *mut c_void,
+    n: usize,
+    pages: *const usize,
+    check_shown: bool,
+) -> *mut c_void {
     let base = address as usize;
     #[cfg(feature = "diagnostics")]
     count_change(n, !pages.is_null());
-    let mut physical = physical();
     // Pages already shown where the title maps them are left as they are.
     // Each change of mapping takes whole views away and maps them again,
     // and under Wine each of those holds the lock over the process's memory
     // map across wineserver requests, which every write-watch asking and
     // protection change of ours waits for. Pages that stay where they are
     // show the same bytes: nothing is told to the GPU side either.
-    if !pages.is_null() && n > 0 {
-        // SAFETY: the title passes `n` page numbers.
-        let wanted = unsafe { std::slice::from_raw_parts(pages, n) };
-        if shown_already(&physical, base, wanted) {
-            larp_gpu::mapping_note(3, n as u64);
-            return address;
-        }
-    }
+    //
     // Until the pages are mapped again: `unmap` takes whole views away and
     // maps what stays of them again, and a mapped view is a reservation
     // until it is committed. A read of title memory in place must not fall
     // into that gap (`larp_gpu::title_memory_remapping`); reads of other
     // bytes go on.
     //
-    // The table is held across that wait, so a change that waits for a
-    // reader in place stops every other mapping call (and `mapped_pages`
-    // gives nothing) until the read ends. What that costs is the log's
-    // "ms of them waiting for reads in place" on the line of changes of
-    // title memory's mapping. No exception handler needs the table
-    // (`alias_pool_pages`), so a fault never waits on it. When
-    // that figure is no longer zero, the steps that lift it: under the table,
-    // compute the range and whether it is shown already; let the table go;
-    // wait for the readers holding nothing; take the table again and compute
-    // the range again; go on if it lies inside the range waited for, else
-    // wait again over the union of the two. The lock order is then the
-    // spans' wait before the table, never the table and then the wait.
-    let (from, to) = reach(&physical, base, n * PAGE);
-    let (from, to) = if pages.is_null() { (from, to) } else { joins(&physical, from, to) };
-    let _changing = larp_gpu::title_memory_remapping(from, to - from);
+    // The wait for those readers is taken holding nothing -- not the table:
+    // under the table the range and the shown check are computed, the table
+    // is let go, the wait is taken, the table is taken again and both are
+    // computed again; the wait stands only if the range lies inside the
+    // range waited for (the relocked call may have joined different
+    // neighbours, or another call may have mapped these pages, which the
+    // shown check then keeps), else the old wait is let go and the wait is
+    // taken again over the union. The lock order is then the spans' wait
+    // before the table, never the table and then the wait, and no fault
+    // handler needs the table (`alias_pool_pages`), so a fault never waits
+    // on it. The mapping syscalls below still run under the table: they
+    // mutate `views`/`placeholders` in step with the host's map.
+    let (mut physical, _changing) = {
+        let mut waited: Option<(usize, usize)> = None;
+        loop {
+            let (from, to) = {
+                let physical = physical();
+                if check_shown && !pages.is_null() && n > 0 {
+                    // SAFETY: the title passes `n` page numbers.
+                    let wanted = unsafe { std::slice::from_raw_parts(pages, n) };
+                    if shown_already(&physical, base, wanted) {
+                        larp_gpu::mapping_note(3, n as u64);
+                        return address;
+                    }
+                }
+                change_range(&physical, base, n, !pages.is_null())
+            };
+            let (wait_from, wait_to) = match waited {
+                Some((from_w, to_w)) => (from_w.min(from), to_w.max(to)),
+                None => (from, to),
+            };
+            let changing = larp_gpu::title_memory_remapping(wait_from, wait_to - wait_from);
+            let physical = physical();
+            if check_shown && !pages.is_null() && n > 0 {
+                // SAFETY: the title passes `n` page numbers.
+                let wanted = unsafe { std::slice::from_raw_parts(pages, n) };
+                if shown_already(&physical, base, wanted) {
+                    larp_gpu::mapping_note(3, n as u64);
+                    return address;
+                }
+            }
+            let (from, to) = change_range(&physical, base, n, !pages.is_null());
+            if wait_from <= from && to <= wait_to {
+                break (physical, changing);
+            }
+            waited = Some((wait_from.min(from), wait_to.max(to)));
+        }
+    };
     unmap(&mut physical, base, n * PAGE);
     if pages.is_null() {
         return address;
@@ -782,18 +835,20 @@ pub extern "system" fn XMemMapPhysicalPages(
             tracing::warn!(page = pages[i], "XMemMapPhysicalPages: unknown page");
             return std::ptr::null_mut();
         };
-        // One view per run of consecutive slices of one section.
-        let run = 1 + pages[i + 1..]
-            .iter()
-            .zip(1..)
-            .take_while(|&(page, k)| {
-                physical.placed(*page).is_some_and(|s| {
-                    Arc::ptr_eq(&s.section, &first.section) && s.index == first.index + k
-                })
-            })
-            .count();
-        if let Some(next) = pages.get(i + run).and_then(|page| physical.placed(*page)) {
-            let why = if Arc::ptr_eq(&next.section, &first.section) {
+        // One view per run of consecutive slices of one section (`placed_ref`:
+        // the scan clones no `Arc` per page, only `first` per run is owned).
+        let mut run = 1;
+        while i + run < n {
+            match physical.placed_ref(pages[i + run]) {
+                Some((section, index)) if Arc::ptr_eq(section, &first.section) && index == first.index + run => run += 1,
+                _ => break,
+            }
+        }
+        if let Some((section, _)) = pages
+            .get(i + run)
+            .and_then(|page| physical.placed_ref(*page))
+        {
+            let why = if Arc::ptr_eq(section, &first.section) {
                 larp_gpu::ViewShort::Place
             } else {
                 larp_gpu::ViewShort::Section
@@ -842,8 +897,9 @@ fn count_change(n: usize, map: bool) {
 /// ([`Physical::slice`]: one place for each page, kept while the page
 /// lives). The views are what is mapped, so nothing more is kept for it.
 /// `false`, with nothing listed, while a mapping call holds the table: the
-/// askers hold locks of `larp_gpu`'s and do not wait for one (a mapping
-/// call waits for the title memory's readers under the table's lock).
+/// askers hold locks of `larp_gpu`'s and do not wait for one (a mapping call
+/// waits for the title memory's readers holding nothing, but maps under
+/// the table).
 fn mapped_pages(from: usize, to: usize, out: &mut Vec<(usize, [usize; 2])>) -> bool {
     let physical = match PHYSICAL.try_lock() {
         Ok(physical) => physical,
@@ -870,20 +926,37 @@ fn mapped_pages(from: usize, to: usize, out: &mut Vec<(usize, [usize; 2])>) -> b
 /// Whether every page of `pages` is shown at `base` on, page after page, by
 /// the views mapped now: mapping them there again changes nothing.
 fn shown_already(physical: &Physical, base: usize, pages: &[usize]) -> bool {
-    pages.iter().enumerate().all(|(k, page)| {
+    // One walk over the views the pages lie in (a view usually covers many
+    // pages), and `placed_ref` per page: no map range search or `Arc` clone
+    // per page.
+    let mut covering = physical
+        .views
+        .range(..=base)
+        .next_back()
+        .filter(|(start, (size, _))| base < *start + size)
+        .map(|(&start, &(size, ref slice))| (start, size, slice));
+    let mut next_from = covering.map_or(base, |(start, size, _)| (start + size).max(start + 1));
+    for (k, page) in pages.iter().enumerate() {
         let at = base + k * PAGE;
-        let Some(want) = physical.placed(*page) else {
+        while covering.is_none_or(|(start, size, _)| at >= start + size) {
+            let Some((&start, &(size, ref slice))) = physical.views.range(next_from..).next() else {
+                return false;
+            };
+            if start > at {
+                return false;
+            }
+            covering = Some((start, size, slice));
+            next_from = (start + size).max(start + 1);
+        }
+        let (start, _, slice) = covering.unwrap();
+        let Some((section, index)) = physical.placed_ref(*page) else {
             return false;
         };
-        physical
-            .views
-            .range(..=at)
-            .next_back()
-            .filter(|(start, (size, _))| at < *start + size)
-            .is_some_and(|(start, (_, slice))| {
-                Arc::ptr_eq(&slice.section, &want.section) && slice.index + (at - start) / PAGE == want.index
-            })
-    })
+        if !Arc::ptr_eq(&slice.section, section) || slice.index + (at - start) / PAGE != index {
+            return false;
+        }
+    }
+    true
 }
 
 /// One page at each address; null `pages`, or a page number 0, unmaps
@@ -966,7 +1039,9 @@ pub extern "system" fn XMemMapPhysicalPagesScatter(
         }
         // SAFETY: inside the title's `n` pages.
         let page = if clear(i) { std::ptr::null() } else { unsafe { pages.add(i) } };
-        if XMemMapPhysicalPages(address(i), run, page).is_null() {
+        // No shown check again: `shown` above took it of every page of the
+        // run under the table.
+        if map_physical_pages(address(i), run, page, false).is_null() {
             return 0;
         }
         i += run;

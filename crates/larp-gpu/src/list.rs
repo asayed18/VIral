@@ -967,10 +967,15 @@ extern "system" fn barrier(this: This, count: u32, barriers: *const Barrier) -> 
     {
         // SAFETY: the title passes `count` barriers.
         let barriers = unsafe { std::slice::from_raw_parts(barriers, count as usize) };
-        let mut host: Vec<Barrier> = barriers
-            .iter()
-            .filter_map(|b| host_barrier(list, b))
-            .collect();
+        // This thread's host barriers of the last call, taken out and
+        // put back below (never borrowed across a translation): the
+        // allocation is reused instead of collected per call.
+        thread_local! {
+            static HOST_BARRIERS: std::cell::RefCell<Vec<Barrier>> = const { std::cell::RefCell::new(Vec::new()) };
+        }
+        let mut host: Vec<Barrier> = HOST_BARRIERS.with(|host| std::mem::take(&mut *host.borrow_mut()));
+        host.clear();
+        host.extend(barriers.iter().filter_map(|b| host_barrier(list, b)));
         // Buffers have host copies, not resources the barrier can name:
         // a barrier on one waits for every shader write before it.
         if barriers.iter().any(|b| {
@@ -996,6 +1001,7 @@ extern "system" fn barrier(this: This, count: u32, barriers: *const Barrier) -> 
             // SAFETY: an open list and live resources.
             unsafe { list.list.ResourceBarrier(host) };
         }
+        HOST_BARRIERS.with(|barriers| *barriers.borrow_mut() = host);
     }
     0
 }

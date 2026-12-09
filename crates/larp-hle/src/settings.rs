@@ -259,7 +259,14 @@ fn ours(target: Target, value: Option<f64>) {
         Target::Sharpening => larp_gpu::sharpen::ask(value.unwrap_or(0.0)),
         Target::Exposure => larp_gpu::planes::ask_exposure(value.unwrap_or(0.0)),
         Target::FrameGenerator => larp_gpu::dlssfg::ask_generator(value.map(|v| v as u32)),
-        Target::TextureDetail => larp_gpu::cardmem::ask_texture_drop(value.unwrap_or(0.0) as u32),
+        // At its default (`None`) the card's budget derives the detail
+        // (`larp_gpu::cardmem` `clear_texture_drop`): one level down on a
+        // small card, full on a larger one. An explicit value, full
+        // included, stands over the derivation.
+        Target::TextureDetail => match value {
+            Some(v) => larp_gpu::cardmem::ask_texture_drop(v as u32),
+            None => larp_gpu::cardmem::clear_texture_drop(),
+        },
         Target::Language => {
             const LANG_TAGS: [&str; 7] = ["en", "de", "fr", "pl", "tr", "zh-CN", "zh-TW"];
             let tag = match value {

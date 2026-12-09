@@ -126,8 +126,9 @@ const CATEGORIES: usize = 10;
 
 /// Where the title keeps the allocator's lock and counters ([`install`]).
 static TITLE: OnceLock<Title> = OnceLock::new();
-/// The pool budget the launch asked for, in bytes; 0 for the title's own
-/// ([`install`], [`lower_budget`]).
+/// The pool budget the launch asked for, in bytes; 0 for none asked
+/// ([`install`], [`lower_budget`]): then [`auto_stream_budget`] derives
+/// one from the card's budget where that is small.
 static ASKED: AtomicU64 = AtomicU64::new(0);
 /// Whether a storage read the layer serves, not finished, writes `[at, at +
 /// len)` (`larp_hle` dstorage `destination_in_flight`).
@@ -186,11 +187,23 @@ pub fn install(title: Title, in_flight: fn(usize, usize) -> bool, budget: Option
 /// multiple of 64 KiB, as the title counts its use (a small page is
 /// refused where the use equals the budget). Only lower: one at or above
 /// the title's leaves the title's.
+///
+/// With no budget asked for, one is derived from the card's budget where
+/// that is small ([`auto_stream_budget`]), here and nowhere later:
+/// lowering the title's budget while the world runs made it retry refused
+/// loads tens of thousands of times a frame (`crate::cardmem`), so the
+/// derivation happens once, at this first call, before any hand-out, and
+/// goes through this same only-lower proportional path.
 fn lower_budget() {
     let asked = ASKED.load(Relaxed) & !0xFFFF;
-    if asked == 0 {
-        return;
-    }
+    let (asked, source) = if asked != 0 {
+        (asked, "asked for (--stream-budget)")
+    } else {
+        match auto_stream_budget() {
+            Some(b) => (b, "derived from the card's budget"),
+            None => return,
+        }
+    };
     let t = title();
     // SAFETY: the title's pool budget, eight bytes in its mapped image.
     let own = unsafe { (t.budget as *const u64).read_volatile() };
@@ -198,7 +211,8 @@ fn lower_budget() {
         tracing::warn!(
             asked_mb = asked >> 20,
             title_mb = own >> 20,
-            "streamed memory: the budget asked for (--stream-budget) is not below the title's, which stays"
+            source,
+            "streamed memory: the budget {source} is not below the title's, which stays"
         );
         return;
     }
@@ -218,13 +232,40 @@ fn lower_budget() {
     unsafe { (t.budget as *mut u64).write_volatile(asked) };
     let mb = |i: usize| categories.iter().map(|c| format!("{:.1}", c[i] as f64 / 1048576.0)).collect::<Vec<_>>().join(", ");
     tracing::info!(
-        "streamed memory: the title's pool budget lowered from {} MB to {} MB (--stream-budget), its category budgets from {} MB to {} MB",
+        "streamed memory: the title's pool budget lowered from {} MB to {} MB ({source}), its category budgets from {} MB to {} MB",
         own >> 20,
         asked >> 20,
         mb(0),
         mb(1)
     );
 }
+
+/// The pool budget derived from the card's budget ([`lower_budget`]),
+/// from the card's figures as [`crate::cardmem`] reports them (the
+/// system's budget, or the launch's `--card-budget` where lower; the
+/// host device is made on first use, as everywhere). `None` on a card
+/// with room, or with no figures: the title's budgets stay.
+fn auto_stream_budget() -> Option<u64> {
+    auto_pool_budget(crate::cardmem::figures()?.budget)
+}
+
+/// The derived pool budget for a card budget of `card` bytes: a quarter
+/// of it (the ratios the layer's own guidance uses: some 2500 MB at
+/// 8-10 GB, 1500 MB at 6 GB), at least [`AUTO_POOL_LEAST`], a multiple of
+/// 64 KiB; `None` at or over [`crate::cardmem::SMALL_CARD`] (a card of
+/// that size holds the title's own budgets), or for no card budget. The
+/// floor keeps a very small card's derived budget from being so low that
+/// the title retries refused loads instead of streaming less; lowering
+/// is still only ever below the title's own ([`lower_budget`]).
+fn auto_pool_budget(card: u64) -> Option<u64> {
+    if card == 0 || card >= crate::cardmem::SMALL_CARD {
+        return None;
+    }
+    Some((card / 4).max(AUTO_POOL_LEAST) & !0xFFFF)
+}
+
+/// The least pool budget the derivation ([`auto_pool_budget`]) gives.
+const AUTO_POOL_LEAST: u64 = 1 << 30;
 
 /// The arena `[base, base + len)` was reserved (in place of
 /// `xmem_pager_init`): hand-outs come from it from now on.
@@ -1038,4 +1079,24 @@ pub(crate) fn line(frames: f64) {
         mb(crate::mips::given_up_bytes()),
         BREACHES.load(Relaxed),
     );
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn auto_pool_budget_scales_down_and_floors() {
+        assert_eq!(auto_pool_budget(0), None);
+        // At or over the small-card bound the title's own budgets stay.
+        assert_eq!(auto_pool_budget(crate::cardmem::SMALL_CARD), None);
+        assert_eq!(auto_pool_budget(16 << 30), None);
+        // A quarter of the card's budget, a multiple of 64 KiB.
+        assert_eq!(auto_pool_budget(8 << 30), Some(2 << 30));
+        assert_eq!(auto_pool_budget(6 << 30), Some((6 << 30) / 4));
+        assert_eq!(auto_pool_budget((10 << 30) - (1 << 20)), Some(((10 << 30) - (1 << 20)) / 4 & !0xFFFF));
+        // The floor: never so low that loads only retry.
+        assert_eq!(auto_pool_budget(2 << 30), Some(AUTO_POOL_LEAST));
+        assert_eq!(auto_pool_budget(1 << 30), Some(AUTO_POOL_LEAST));
+    }
 }

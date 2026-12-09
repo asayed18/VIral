@@ -187,17 +187,36 @@ pub(crate) fn figures() -> Option<Figures> {
 /// (`apps/larp` `hooks.rs` `stream_band`); the title then drops the
 /// levels through its own jobs and sets its own views. Textures loaded
 /// whole with their resource have no bands and keep every level.
+///
+/// With nothing asked for ([`clear_texture_drop`], the option at its
+/// default) the detail is derived from the card's budget
+/// ([`auto_texture_drop`]): one level down on a small card, full else.
+/// An explicit ask, `full` included, always wins over the derivation.
 static TEXTURE_DROP: AtomicU64 = AtomicU64::new(0);
+/// Whether an ask ([`ask_texture_drop`]) stands, as against the derived
+/// default ([`auto_texture_drop`]).
+static TEXTURE_DROP_SET: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
 
 /// Whether the title's band choice is the layer's (`stream_band` placed).
 static TEXTURE_DROP_PLACED: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
 
-/// The player's texture detail: `levels` below the title's choice.
+/// The player's texture detail: `levels` below the title's choice. An
+/// explicit ask, `full` (0) included, stands over the derived default
+/// ([`auto_texture_drop`]) until [`clear_texture_drop`].
 pub fn ask_texture_drop(levels: u32) {
     let levels = levels.min(MOST_TEXTURE_DROP);
-    if TEXTURE_DROP.swap(u64::from(levels), Relaxed) != u64::from(levels) {
+    let changed = TEXTURE_DROP.swap(u64::from(levels), Relaxed) != u64::from(levels);
+    TEXTURE_DROP_SET.store(true, std::sync::atomic::Ordering::Release);
+    if changed {
         tracing::info!("card memory: streamed textures {levels} levels below the title's choice");
     }
+}
+
+/// No texture detail asked for (the option at its default): the derived
+/// default ([`auto_texture_drop`]) applies again.
+pub fn clear_texture_drop() {
+    TEXTURE_DROP.store(0, Relaxed);
+    TEXTURE_DROP_SET.store(false, std::sync::atomic::Ordering::Release);
 }
 
 /// The most levels [`ask_texture_drop`] takes: the bands are four, and the
@@ -205,9 +224,38 @@ pub fn ask_texture_drop(levels: u32) {
 const MOST_TEXTURE_DROP: u32 = 2;
 
 /// The levels below the title's choice; read at every band the title
-/// chooses.
+/// chooses. An explicit ask ([`ask_texture_drop`]) stands; otherwise the
+/// derived default ([`auto_texture_drop`]): one level down where the
+/// card's budget is small ([`SMALL_CARD`]), full elsewhere.
 pub fn texture_drop() -> u32 {
-    TEXTURE_DROP.load(Relaxed) as u32
+    if TEXTURE_DROP_SET.load(std::sync::atomic::Ordering::Acquire) {
+        return TEXTURE_DROP.load(Relaxed) as u32;
+    }
+    auto_texture_drop()
+}
+
+/// The derived texture detail: one level below the title's choice on a
+/// card whose budget is under [`SMALL_CARD`], full on a larger one (and
+/// with no figures). Decided once, from the first figures there are, and
+/// held for the run: the budget moves while the title runs, and a detail
+/// changed under way would churn the streamed textures. Until figures
+/// are there the answer is full, latched to nothing.
+fn auto_texture_drop() -> u32 {
+    static AUTO: std::sync::OnceLock<u32> = std::sync::OnceLock::new();
+    if let Some(&levels) = AUTO.get() {
+        return levels;
+    }
+    let Some(f) = figures() else { return 0 };
+    let levels = u32::from(f.budget < SMALL_CARD);
+    let _ = AUTO.set(levels);
+    if levels != 0 {
+        tracing::info!(
+            budget_mb = f.budget >> 20,
+            "card memory: streamed textures 1 level below the title's choice (the card's budget is small; \
+             the texture detail option at its default; ask for full to override)"
+        );
+    }
+    levels
 }
 
 /// The title's band choice is the layer's: [`ask_texture_drop`] reaches it.
@@ -269,11 +317,16 @@ pub(crate) fn share_pool() -> bool {
     })
 }
 
+/// A small card's budget: under this the layer derives defaults from the
+/// card's size instead of leaving the title's (the streamed pool budget,
+/// `crate::pager`; the texture detail, [`auto_texture_drop`]). (The
+/// system's budget is under the card's size: a card of 10 GB has about 9.)
+pub(crate) const SMALL_CARD: u64 = 10 << 30;
+
 /// The budget under which the alias pool's host copies share memory
 /// ([`share_pool`]): as a Series S, with a host copy each, the layer held
-/// 9.4 to 9.7 GB on the card. (The system's budget is under the card's
-/// size: a card of 10 GB has about 9.)
-const SHARE_UNDER: u64 = 10 << 30;
+/// 9.4 to 9.7 GB on the card.
+const SHARE_UNDER: u64 = SMALL_CARD;
 
 /// The bytes [`may_place`] allowed since the last look at the system.
 static PLACED_SINCE: AtomicU64 = AtomicU64::new(0);

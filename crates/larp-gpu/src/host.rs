@@ -2768,9 +2768,13 @@ fn inflight_fetch() -> bool {
 }
 
 /// The bytes of the PC's memory pieces fetched inside flights go to
-/// ([`inflight_fetch`]): 64 MiB, 1,024 slots ([`inflight_slots`]). A
-/// flight whose flagged pieces find no free slot lands the old way.
-const INFLIGHT_FETCH_BYTES: u64 = 64 << 20;
+/// ([`inflight_fetch`]): 256 MiB, 4,096 slots ([`inflight_slots`]). A
+/// flight whose flagged pieces find no free slot lands the old way,
+/// behind a wait for the card. The buffer is one committed resource
+/// made once (`make_card_inflight`), so the raise costs its size in
+/// system memory for the run (slots past what flights use stay
+/// untouched), in exchange for not running out of slots in the air.
+const INFLIGHT_FETCH_BYTES: u64 = 256 << 20;
 
 /// A slot of [`CARD_FETCH`]: a 64 KiB piece as the compare cuts it, widened
 /// to 16 bytes at both ends (one more 16-byte step where the copy does not
@@ -6558,9 +6562,7 @@ impl Host {
             if !seen.insert(std::sync::Arc::as_ptr(&u.host) as usize) {
                 continue;
             }
-            let (there, from) = crate::barriers::bracket(&u.host, crate::barriers::ACCESS_COPY_DEST);
-            to_copy.extend(there);
-            back.extend(from);
+            crate::barriers::bracket_into(&u.host, crate::barriers::ACCESS_COPY_DEST, &mut to_copy, &mut back);
         }
         let Some((lease, list)) = self.small_list() else {
             fail(format_args!("no host list for the texture events' uploads into texture objects"));
@@ -12401,11 +12403,21 @@ impl Host {
             // submission made of it below (`crate::cardzones::layer`).
             crate::cardzones::layer(list, false, "layer: the present's copy");
             let reads = if whole { crate::barriers::ACCESS_COPY_SOURCE } else { crate::barriers::ACCESS_SHADER_RESOURCE };
-            let (mut read, mut unread) = crate::barriers::bracket(shown, reads);
+            // The present's barrier lists, kept in thread-local storage
+            // between presents (taken out here, put back once recorded
+            // below): their capacity is reused instead of allocated per
+            // bracketed texture per frame.
+            thread_local! {
+                static PRESENT_BRACKETS: std::cell::RefCell<(Vec<crate::barriers::Texture>, Vec<crate::barriers::Texture>)> =
+                    const { std::cell::RefCell::new((Vec::new(), Vec::new())) };
+            }
+            let (mut read, mut unread) = PRESENT_BRACKETS.with(|brackets| {
+                let mut brackets = brackets.borrow_mut();
+                (std::mem::take(&mut brackets.0), std::mem::take(&mut brackets.1))
+            });
+            crate::barriers::bracket_into(shown, reads, &mut read, &mut unread);
             for plane in &over {
-                let (there, from) = crate::barriers::bracket(plane.0, crate::barriers::ACCESS_SHADER_RESOURCE);
-                read.extend(there);
-                unread.extend(from);
+                crate::barriers::bracket_into(plane.0, crate::barriers::ACCESS_SHADER_RESOURCE, &mut read, &mut unread);
             }
             crate::barriers::record_textures(list, &read);
             // The picture: the first plane, then the others over it. With
@@ -12451,6 +12463,7 @@ impl Host {
             #[cfg(feature = "diagnostics")]
             let rows = crate::passrec::rows(list, texture, frame);
             crate::barriers::record_textures(list, &unread);
+            PRESENT_BRACKETS.with(|brackets| *brackets.borrow_mut() = (read, unread));
             list.ResourceBarrier(&[transition(&back, D3D12_RESOURCE_STATE_COPY_DEST, D3D12_RESOURCE_STATE_PRESENT)]);
             crate::cardzones::layer_close(list);
             copy.close();

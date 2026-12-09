@@ -303,8 +303,22 @@ fn holds(layout: u32, access: u32) -> bool {
 /// no layout (the title's last barrier left it UNDEFINED) is taken from
 /// and back to UNDEFINED with no access, as the specification asks.
 pub(crate) fn bracket(texture: &crate::resource::HostTexture, access: u32) -> (Vec<Texture>, Vec<Texture>) {
-    let mut there = Vec::new();
-    let mut back = Vec::new();
+    let (mut there, mut back) = (Vec::new(), Vec::new());
+    bracket_into(texture, access, &mut there, &mut back);
+    (there, back)
+}
+
+/// [`bracket`]'s barriers appended to `there` and `back` (not cleared):
+/// a caller that brackets several textures into lists it keeps (the
+/// present's, reused across frames) pays no per-texture temporaries.
+pub(crate) fn bracket_into(
+    texture: &crate::resource::HostTexture,
+    access: u32,
+    there: &mut Vec<Texture>,
+    back: &mut Vec<Texture>,
+) {
+    #[cfg(feature = "diagnostics")]
+    let before = there.len();
     for (sub, layout) in texture.layouts() {
         if holds(layout, access) {
             continue;
@@ -314,8 +328,7 @@ pub(crate) fn bracket(texture: &crate::resource::HostTexture, access: u32) -> (V
         back.push(from);
     }
     #[cfg(feature = "diagnostics")]
-    stats::add(stats::BRACKETS, there.len() as u64);
-    (there, back)
+    stats::add(stats::BRACKETS, (there.len() - before) as u64);
 }
 
 /// The two barriers that take the subresources `sub` of `texture` from

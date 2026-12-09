@@ -240,10 +240,17 @@ fn call(what: &'static str, name: &str) -> Call {
 
 impl Drop for Call {
     fn drop(&mut self) {
-        CALLS
-            .lock()
-            .unwrap_or_else(|e| e.into_inner())
-            .retain(|c| (c.0, c.3) != (self.0, self.1));
+        let mut calls = CALLS.lock().unwrap_or_else(|e| e.into_inner());
+        // The common case: this creation is the last listed (creations
+        // end in the order they began on a thread, and bursts of them
+        // run one at a time): pop it instead of scanning the list. A
+        // creation of another thread listed after it falls back to the
+        // scan.
+        if matches!(calls.last(), Some(c) if (c.0, c.3) == (self.0, self.1)) {
+            calls.pop();
+        } else {
+            calls.retain(|c| (c.0, c.3) != (self.0, self.1));
+        }
     }
 }
 

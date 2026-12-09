@@ -906,6 +906,15 @@ fn fail(request: &Request, hr: HRESULT, why: &str) -> HRESULT {
     hr
 }
 
+thread_local! {
+    /// A worker's reused plain-read bounce buffer (workers are the
+    /// scheduler's own threads, [`work`]): grown to the largest plain file
+    /// read it has served, so a request neither allocates nor zeroes
+    /// `size` bytes. Held only for one `read_into`+copy, which fills it
+    /// whole or fails, and put back on both paths.
+    static BOUNCE: std::cell::RefCell<Vec<u8>> = const { std::cell::RefCell::new(Vec::new()) };
+}
+
 /// Reads, inflates and/or unpacks, and writes one request; how it was
 /// served.
 fn execute(request: &Request, into: Option<&Destination>) -> Result<Served, HRESULT> {
@@ -952,10 +961,14 @@ fn execute(request: &Request, into: Option<&Destination>) -> Result<Served, HRES
                 if !bounce {
                     return read_into(request, out).map(|()| size);
                 }
-                let mut data = vec![0; size];
-                read_into(request, &mut data)?;
-                out.copy_from_slice(&data);
-                Ok(size)
+                let mut data = BOUNCE.with(|slot| std::mem::take(&mut *slot.borrow_mut()));
+                data.resize(size, 0);
+                let read = read_into(request, &mut data).map(|()| {
+                    out.copy_from_slice(&data);
+                    size
+                });
+                BOUNCE.with(|slot| *slot.borrow_mut() = data);
+                read
             })
         })
         .map(|()| Served::Plain)
