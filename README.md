@@ -25,6 +25,11 @@ developer or publisher.
 VIral is a GPL-3.0-or-later fork of [larp / LarpCity](https://github.com/larpcity/larp),
 built on **VIctory** by Marvisak.
 
+*How it works, in one line:* it's an Xbox **GDK compatibility layer** for the
+**Scarlett (Xbox Series)** build — it implements the console's
+`xgameruntime.dll` and `d3d12_xs.dll` APIs, translates console shaders to
+DirectX 12, and loads the `.rpf` archives from your own copy of the game.
+
 ---
 
 ## Performance: original larp vs. VIral
