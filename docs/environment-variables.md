@@ -54,6 +54,8 @@ Set these in `Larp\bin\launch.ps1` (or in your shell before running `larp.exe ru
 | `LARP_LEAVE_OUT` | `<hash1>,<hash2>` | unset | Comma-separated 16-hex-char shader hashes whose pipelines should be skipped. |
 | `LARP_PRELOAD_THREADS` | `low`, `medium`, `high`, `max`, `<1..32>` | `high` (75%) | Worker thread count for background shader/pipeline compilation. |
 | `LARP_PIPELINE_WAIT_MS` | `<ms>` (e.g. `8`) | `8` | Per-frame wait budget (ms) for graphics pipelines, so new shaders compiling while driving don't hitch/stutter. Set `0` to disable. |
+| `LARP_RT` | `off` | unset (auto) | `off` disables host ray tracing entirely (no structures built, ray-query dispatches dropped) on any GPU; unset enables it where the device has ray-tracing tier 1.1+. |
+| `LARP_RT_POSITIONS_MB` | `1..4095` | `512` | Host ray-tracing positions pool size in MiB. |
 | `LARP_LANGUAGE` | `auto`, `en`, `de`, `fr`, `pl`, `tr`, `zh-CN`, `zh-TW` | `auto` (OS UI) | UI/overlay/CLI language (also switchable live in the `F10` menu or via `--lang`). |
 | `LARP_DSTORAGE_WORKERS` | `<1..64>` | logical cores | Worker thread count for DirectStorage decompression. |
 | `LARP_DSTORAGE_STAGING_MB` | `<16..512>` | `32` | DirectStorage staging buffer size in MiB for fast NVMe drives. |

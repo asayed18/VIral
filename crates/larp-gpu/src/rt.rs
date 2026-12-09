@@ -191,10 +191,31 @@ unsafe impl Sync for Ready {}
 
 static READY: OnceLock<Option<Ready>> = OnceLock::new();
 
+/// `LARP_RT=off`: host ray tracing stays off whatever the device has
+/// (the tier-<1.1 path below): the title's build calls make no structures
+/// and its ray-query dispatches are dropped. For a card or a scene where
+/// the host structures and traversals cost more than the effects do.
+fn rt_off() -> bool {
+    static OFF: OnceLock<bool> = OnceLock::new();
+    *OFF.get_or_init(|| {
+        std::env::var("LARP_RT").is_ok_and(|v| v.trim().eq_ignore_ascii_case("off"))
+    })
+}
+
 /// [`Ready`], made at the first ask (from a builder hook, the prebuild's or the structure
 /// memory's detour: no lock of the layer is held there, and making it runs a list of ours);
-/// `None` without the builder's hooks or below ray-tracing tier 1.1.
+/// `None` without the builder's hooks, below ray-tracing tier 1.1, or at `LARP_RT=off`.
 fn ready() -> Option<&'static Ready> {
+    if rt_off() {
+        static SAID: std::sync::Once = std::sync::Once::new();
+        SAID.call_once(|| {
+            tracing::warn!(
+                "host ray tracing: off by LARP_RT=off, the title's build, rehydrate and copy calls make no structures, and the \
+                 dispatches of the programs translated with host queries are dropped"
+            );
+        });
+        return None;
+    }
     if !crate::bvh::hooked() {
         return None;
     }
