@@ -37,7 +37,7 @@ jobs:
         run: cargo build --release -p larp
 
       - name: Upload test binary (7-day artifact)
-        uses: actions/upload-artifact@v4
+        uses: actions/upload-artifact@v7
         with:
           name: larp-viral-ci-${{ github.sha }}
           path: target/release/larp.exe
