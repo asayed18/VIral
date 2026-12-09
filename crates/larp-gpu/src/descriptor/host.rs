@@ -1040,6 +1040,18 @@ impl HostHeap {
         within(from, from + len)
     }
 
+    /// The heap view's range ([`HostHeap::heap_view`]): `(0, 0)` until it is
+    /// made, then the fed heap's bytes it shows. Stored once and never
+    /// changed, so an answer held for a place in it is checked against this.
+    pub(crate) fn heap_range(&self) -> (u64, u64) {
+        use std::sync::atomic::Ordering::Acquire;
+        let (range, _) = &self.heap_view;
+        // (The end is stored last: with it, the start is there, as in `heap_view`.)
+        let end = range[1].load(Acquire);
+        let start = range[0].load(Acquire);
+        (start, end)
+    }
+
     /// The null slot that ends the title's slots in a view heap, what a
     /// list's entry of no view names.
     pub(crate) fn title_null(&self) -> u32 {

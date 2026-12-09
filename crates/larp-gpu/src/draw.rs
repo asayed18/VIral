@@ -511,6 +511,9 @@ impl Asker {
 /// Slots of a [`Memo`].
 const MEMO_SLOTS: usize = 64;
 
+/// Slots of a memo's fed-heap places ([`Memo::fed_view`]).
+const FED_SLOTS: usize = 128;
+
 /// The host copies `crate::shadow::find` gave a list's draws, by (address,
 /// length), one per slot by a hash of the two (a later answer takes the
 /// slot); bytes of the fed heap are answered ahead of it ([`Memo::find`]). An answer stands while no change was told
@@ -525,6 +528,13 @@ const MEMO_SLOTS: usize = 64;
 #[derive(Default)]
 struct Memo {
     slots: Vec<Option<(u64, u64, std::sync::Arc<crate::shadow::Shadow>)>>,
+    /// Places in the fed heap's heap view ([`Memo::fed_view`]), by (address,
+    /// bytes): the view's range held with them, the copy and the offset in
+    /// units of 16 bytes. They stand across [`Memo::clear`]: the copy is
+    /// made once and never let go (`crate::heapfeed`'s), the range is stored
+    /// once (`HostHeap::heap_range`), and a hit is checked against the range
+    /// held now, so no change a clear answers to can stale one.
+    fed: Vec<Option<(u64, u64, u64, u64, std::sync::Arc<crate::shadow::Shadow>, u32)>>,
     /// Slots that hold an answer.
     filled: usize,
     /// The count of changes and the frame the answers were given at.
@@ -621,6 +631,65 @@ impl Memo {
             self.slots[i] = Some((address, len, shadow.clone()));
         }
         found
+    }
+
+    /// The fed heap's copy and where `[address, address + size)` lies in
+    /// `host`'s heap view (in units of 16 bytes), for a table's constant
+    /// views and the entries named by their bytes' place
+    /// ([`table_constants`], [`bytes_word`]): none where the bytes are not
+    /// the fed heap's or the view does not show them on 16 bytes. The
+    /// caller still asks the copy's refresh for its list, as it did for
+    /// every such place.
+    ///
+    /// The answer stands while the heap view's range stands
+    /// (`HostHeap::heap_range`, checked at every hit): the fed copy is made
+    /// once and never let go (`crate::heapfeed`'s, which every ask in its
+    /// range answers with), the range is stored once when the view is made
+    /// and never changed, and the offset is a function of the address and
+    /// the range alone. A miss is found as the asks found it before this
+    /// cache ([`Memo::find`] and `heap_view`, diagnostics checks included)
+    /// and kept; a hit takes no find and no check, and is counted as the
+    /// fed answer it replaces (`RESOLVED_FED`).
+    fn fed_view<'a>(
+        &'a mut self,
+        host: &crate::descriptor::host::HostHeap,
+        address: u64,
+        size: u32,
+        asker: Asker,
+    ) -> Option<(&'a std::sync::Arc<crate::shadow::Shadow>, u32)> {
+        if self.fed.is_empty() {
+            self.fed.resize_with(FED_SLOTS, || None);
+        }
+        let h = (address ^ address >> 17 ^ u64::from(size).rotate_left(29)).wrapping_mul(0x9E37_79B9_7F4A_7C15);
+        let i = (h >> 58) as usize % FED_SLOTS;
+        let hit = match &self.fed[i] {
+            Some((a, s, start, end, _, _)) if *a == address && *s == u64::from(size) => {
+                let (lo, hi) = host.heap_range();
+                (hi != 0 && hi == *end && lo == *start).then_some(())
+            }
+            _ => None,
+        };
+        if hit.is_some() {
+            #[cfg(feature = "diagnostics")]
+            crate::descriptor::host::drawstat::add(crate::descriptor::host::drawstat::RESOLVED_FED, 1);
+            let entry = self.fed[i].as_ref().unwrap();
+            return Some((&entry.4, entry.5));
+        }
+        if !crate::heapfeed::holds(address, u64::from(size)) {
+            return None;
+        }
+        let shadow = self.find(address, u64::from(size), asker)?;
+        if !shadow.fed() {
+            return None;
+        }
+        let units = host.heap_view(address, size)?;
+        let (start, end) = host.heap_range();
+        if end == 0 {
+            return None;
+        }
+        self.fed[i] = Some((address, u64::from(size), start, end, shadow, units));
+        let entry = self.fed[i].as_ref().unwrap();
+        Some((&entry.4, entry.5))
     }
 }
 
@@ -1452,20 +1521,20 @@ fn table_constants(
     // closed (announced before, and the list's submission goes behind their
     // copies). The ask for its refresh moves no bytes: the submission reads
     // it as the list's read of that memory.
+    if let Some((shadow, units)) = memo.fed_view(host, address, size, Asker::Constants) {
+        shadow.refresh(list, address, u64::from(size), Ask::sized(Who::TableCbv, u64::from(size)));
+        crate::host::CONSTANTS_IN_PLACE.fetch_add(1, Ordering::Relaxed);
+        #[cfg(feature = "diagnostics")]
+        drawstat::add(drawstat::CONSTANTS_OFF_256, u64::from(!address.is_multiple_of(256)));
+        return Some(Constants::InHeap(units));
+    }
     if crate::heapfeed::holds(address, u64::from(size))
         && let Some(shadow) = memo.find(address, u64::from(size), Asker::Constants)
         && shadow.fed()
     {
-        if let Some(units) = host.heap_view(address, size) {
-            shadow.refresh(list, address, u64::from(size), Ask::sized(Who::TableCbv, u64::from(size)));
-            crate::host::CONSTANTS_IN_PLACE.fetch_add(1, Ordering::Relaxed);
-            #[cfg(feature = "diagnostics")]
-            drawstat::add(drawstat::CONSTANTS_OFF_256, u64::from(!address.is_multiple_of(256)));
-            return Some(Constants::InHeap(units));
-        }
-        // No heap view: on 256 bytes with the view's room, bound in the card
-        // buffer where it is, as a root view is; else filled from title
-        // memory below.
+        // In the fed heap but not shown by the heap view: on 256 bytes with
+        // the view's room, bound in the card buffer where it is, as a root
+        // view is; else filled from title memory below.
         if shadow.room(address) >= u64::from(size).next_multiple_of(256)
             && let Some(offset) = shadow.offset_in(address).filter(|at| at.is_multiple_of(256))
         {
@@ -5382,13 +5451,14 @@ impl State {
                 if from_before {
                     built.found[k as usize / 64] |= 1 << (k % 64);
                 }
-                let entry = match title(k).and_then(|_| bytes_word(list, host, handle(k))) {
+                let staged = title(k).and_then(|_| crate::descriptor::staged_record(handle(k)));
+                let entry = match title(k).and_then(|_| bytes_word(list, host, &mut self.memo, &staged)) {
                     Some(word) => {
                         built.bytes.push(k);
                         Entry { word, owed: false, lasts: Lasts::List, own: Own::Place }
                     }
                     None => {
-                        self.list_entry(list, title(k), host, heap_key, staged_here, handle(k), entry_kind(e), reads.has(k), kept)?
+                        self.list_entry(list, title(k), host, heap_key, staged_here, handle(k), staged, entry_kind(e), reads.has(k), kept)?
                     }
                 };
                 changed |= entry.word != built.words[k as usize];
@@ -5434,8 +5504,18 @@ impl State {
                     Own::None => None,
                     own => Some((own, *word)),
                 };
-                let entry =
-                    self.list_entry(list, title(k), host, heap_key, staged_here, handle(k), entry_kind(*e), reads.has(k), kept);
+                let entry = self.list_entry(
+                    list,
+                    title(k),
+                    host,
+                    heap_key,
+                    staged_here,
+                    handle(k),
+                    crate::descriptor::staged_record(handle(k)),
+                    entry_kind(*e),
+                    reads.has(k),
+                    kept,
+                );
                 let Some(entry) = entry else {
                     built.made = false;
                     return None;
@@ -5542,10 +5622,11 @@ impl State {
         was_bytes: bool,
     ) {
         use crate::tablefill::{self, N};
+        let staged = crate::descriptor::staged_record(handle);
         let found = if was_bytes {
-            bytes_word(list, host, handle)
+            bytes_word(list, host, &mut self.memo, &staged)
         } else {
-            self.list_entry(list, title, host, heap_key, staged_here, handle, entry_kind(old), false, None)
+            self.list_entry(list, title, host, heap_key, staged_here, handle, staged, entry_kind(old), false, None)
                 .filter(|e| e.own == Own::of(old))
                 .map(|e| e.word)
         };
@@ -5726,6 +5807,10 @@ impl State {
     /// (`crate::descriptor::stage::quick`). Otherwise the view is taken
     /// (found, or made now; nothing is held for it, [`State::live`]) and
     /// made readable.
+    ///
+    /// `record`: the record at `handle` as the caller read it
+    /// (`crate::descriptor::staged_record`), shared with the walk's other
+    /// reads of it ([`bytes_word`]) so a build reads it once.
     #[allow(clippy::too_many_arguments)]
     fn list_entry(
         &mut self,
@@ -5735,6 +5820,7 @@ impl State {
         heap_key: usize,
         staged_here: bool,
         handle: u64,
+        record: Option<crate::descriptor::Record>,
         kind: ResourceType,
         read: bool,
         kept: Option<(Own, u32)>,
@@ -5766,7 +5852,6 @@ impl State {
             count(null_kind);
             return Some(Entry { word: host.title_null(), owed: false, lasts: Lasts::List, own: Own::None });
         }
-        let record = crate::descriptor::staged_record(handle);
         // Named by the list already, with nothing left to make readable (or
         // nothing to make readable now: the stage does not read it).
         if staged_here
@@ -6781,8 +6866,8 @@ fn entry_kind(entry: u32) -> ResourceType {
     }
 }
 
-/// The word of the table entry at `handle` if its record carries bytes of
-/// the fed heap (`crate::descriptor::stage::carried_bytes`): their place in
+/// The word of a table entry if its record (`record`, as its builder read
+/// it) carries bytes of the fed heap (`crate::descriptor::stage::carried_bytes`): their place in
 /// the heap view (`larp_shader::emit::BYTES_IN_HEAP`), and the list's
 /// read of them noted, as for a table's constants ([`table_constants`]):
 /// they are complete before the list is closed, and its submission goes
@@ -6790,11 +6875,15 @@ fn entry_kind(entry: u32) -> ResourceType {
 /// stands while the list does. None for any other record, and for bytes the
 /// heap view does not show on 16 bytes (or with no heap view): that entry
 /// is a view like any other.
-fn bytes_word(list: &HostList, host: &crate::descriptor::host::HostHeap, handle: u64) -> Option<u32> {
-    let r = crate::descriptor::staged_record(handle)?;
-    let (at, len) = crate::descriptor::stage::carried_bytes(&r)?;
-    let units = host.heap_view(at, len)?;
-    let copy = crate::heapfeed::copy_holding(at, u64::from(len))?;
+fn bytes_word(
+    list: &HostList,
+    host: &crate::descriptor::host::HostHeap,
+    memo: &mut Memo,
+    record: &Option<crate::descriptor::Record>,
+) -> Option<u32> {
+    let r = record.as_ref()?;
+    let (at, len) = crate::descriptor::stage::carried_bytes(r)?;
+    let (copy, units) = memo.fed_view(host, at, len, Asker::TableView)?;
     copy.refresh(list, at, u64::from(len), Ask::sized(Who::TableSrv, u64::from(len)));
     Some(larp_shader::emit::BYTES_IN_HEAP | units)
 }

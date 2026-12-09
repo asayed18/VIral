@@ -261,17 +261,20 @@ impl Spans {
     }
 }
 
-/// The copies `copies` (the buffer each writes, as its interface pointer;
-/// the offset there; bytes), in the order they were taken, as the copy
-/// queue's runs: indices into `copies`, in order. The same bytes are the
-/// same offsets of the same buffer (the destinations are buffers of their
-/// own: no two alias). A copy all of whose bytes later copies write is left
-/// out (those hold later bytes); a copy that writes a byte an earlier copy
-/// of the run writes begins the next run, which the queue runs after it.
-fn copy_runs(copies: &[(usize, u64, u64)]) -> Vec<Vec<usize>> {
+/// `copies` in the order they were taken, as the copy queue's runs:
+/// indices into `copies`, in order. The same bytes are the same offsets of
+/// the same buffer (the destinations are buffers of their own: no two
+/// alias). A copy all of whose bytes later copies write is left out (those
+/// hold later bytes); a copy that writes a byte an earlier copy of the run
+/// writes begins the next run, which the queue runs after it.
+fn copy_runs(copies: &[CopyUp]) -> Vec<Vec<usize>> {
+    // (The buffer each writes, as its interface pointer; the offset there;
+    // bytes.)
+    let place = |i: usize| (copies[i].to.as_raw() as usize, copies[i].at, copies[i].len);
     let mut later: std::collections::HashMap<usize, Spans> = std::collections::HashMap::new();
     let mut kept = vec![false; copies.len()];
-    for (i, &(to, at, len)) in copies.iter().enumerate().rev() {
+    for i in (0..copies.len()).rev() {
+        let (to, at, len) = place(i);
         let later = later.entry(to).or_default();
         if !later.covers(at, at + len) {
             kept[i] = true;
@@ -280,7 +283,8 @@ fn copy_runs(copies: &[(usize, u64, u64)]) -> Vec<Vec<usize>> {
     }
     let mut runs: Vec<Vec<usize>> = Vec::new();
     let mut run: std::collections::HashMap<usize, Spans> = std::collections::HashMap::new();
-    for (i, &(to, at, len)) in copies.iter().enumerate().filter(|(i, _)| kept[*i]) {
+    for i in (0..copies.len()).filter(|&i| kept[i]) {
+        let (to, at, len) = place(i);
         if runs.is_empty() || run.get(&to).is_some_and(|s| s.meets(at, at + len)) {
             runs.push(Vec::new());
             run.clear();
@@ -6130,6 +6134,11 @@ impl Host {
     /// `ExecuteCommandLists` call of its own, in order, its copies writing no
     /// byte another copy of the run writes; a byte two runs write is written
     /// by the later run last, the calls finishing in order on the queue).
+    /// Copies of a run recorded back to back that continue one another in
+    /// the same buffers on both sides, with no gap on either side, are
+    /// recorded as one copy: the run's copies write no byte another of the
+    /// run writes, and nothing stands between the two in the list, so the
+    /// one copy writes the bytes the two did.
     /// The copy queue's fence is signalled behind them where the next host
     /// submission's queue goes behind them ([`Host::behind_copies`]), so
     /// that one submission's sends of every class take one signal. The lists
@@ -6141,8 +6150,27 @@ impl Host {
         if copies.is_empty() {
             return;
         }
-        let places: Vec<(usize, u64, u64)> = copies.iter().map(|c| (c.to.as_raw() as usize, c.at, c.len)).collect();
-        for run in copy_runs(&places) {
+        for run in copy_runs(copies) {
+            // The run's copies as recorded: back-to-back ones that continue
+            // one another in the same buffers on both sides as one copy
+            // each (its first copy's class, with their bytes).
+            let mut groups: Vec<(usize, u64)> = Vec::with_capacity(run.len());
+            for &i in &run {
+                let copy = &copies[i];
+                let extends = groups.last().is_some_and(|&(p, len)| {
+                    let first = &copies[p];
+                    first.class as usize == copy.class as usize
+                        && first.to.as_raw() == copy.to.as_raw()
+                        && first.from.as_raw() == copy.from.as_raw()
+                        && first.at.checked_add(len) == Some(copy.at)
+                        && first.offset.checked_add(len) == Some(copy.offset)
+                });
+                if extends {
+                    groups.last_mut().unwrap().1 += copy.len;
+                } else {
+                    groups.push((i, copy.len));
+                }
+            }
             let Some((lease, list)) = self.copy_list() else {
                 fail(format_args!("no list for the copy queue"));
             };
@@ -6150,8 +6178,9 @@ impl Host {
             // caller keeps them until this one has).
             let sent = unsafe {
                 crate::submitzones::host(|| -> windows::core::Result<()> {
-                    for copy in run.iter().map(|&i| &copies[i]) {
-                        list.CopyBufferRegion(&copy.to, copy.at, &copy.from, copy.offset, copy.len);
+                    for &(p, len) in &groups {
+                        let copy = &copies[p];
+                        list.CopyBufferRegion(&copy.to, copy.at, &copy.from, copy.offset, len);
                     }
                     list.Close()?;
                     self.copy_queue.ExecuteCommandLists(&[Some(list.cast()?)]);
@@ -6162,9 +6191,9 @@ impl Host {
                 fail(format_args!("copies could not be sent on the copy queue ({e})"));
             }
             keep_copy(number, (lease, list));
-            for copy in run.iter().map(|&i| &copies[i]) {
-                COPY_COUNTS[2 * copy.class as usize].fetch_add(1, Ordering::Relaxed);
-                COPY_COUNTS[2 * copy.class as usize + 1].fetch_add(copy.len, Ordering::Relaxed);
+            for &(p, len) in &groups {
+                COPY_COUNTS[2 * copies[p].class as usize].fetch_add(1, Ordering::Relaxed);
+                COPY_COUNTS[2 * copies[p].class as usize + 1].fetch_add(len, Ordering::Relaxed);
             }
             COPY_COUNTS[COPY_LIST_COUNT].fetch_add(1, Ordering::Relaxed);
             COPIES_UNSIGNALLED.store(true, Ordering::Relaxed);
