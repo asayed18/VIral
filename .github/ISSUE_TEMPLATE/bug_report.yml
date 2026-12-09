@@ -1,0 +1,39 @@
+name: Bug report
+description: Report a crash, wrong output, or broken input/audio in VIral
+title: "[Bug]: "
+labels: ["bug"]
+body:
+  - type: markdown
+    attributes:
+      value: |
+        Thanks for reporting. First check the [Troubleshooting guide](https://github.com/asayed18/larp-viral/blob/main/docs/troubleshooting-and-crashes.md) and [FAQ](https://github.com/asayed18/larp-viral/blob/main/docs/faq.md) — most exit codes are covered there.
+        For crashes, please run `larp.exe zip-logs` and attach the generated `Larp\logs\larp-logs-*.zip` (your Windows username is stripped automatically).
+  - type: textarea
+    id: what-happened
+    attributes:
+      label: What happened?
+      description: Error message / exit code, when it happens (startup, title screen, driving...)
+    validations:
+      required: true
+  - type: input
+    id: hardware
+    attributes:
+      label: GPU + driver version (e.g. RTX 4070, driver 566.36)
+    validations:
+      required: true
+  - type: input
+    id: system
+    attributes:
+      label: CPU, RAM, Windows version, launcher used (series-s.cmd or series-x.cmd)
+    validations:
+      required: true
+  - type: textarea
+    id: repro
+    attributes:
+      label: Steps to reproduce
+      placeholder: 1. Extract ... 2. Run series-s.cmd ... 3. Crash occurs ...
+  - type: textarea
+    id: logs
+    attributes:
+      label: Logs
+      description: Attach the zip-logs archive to this issue after submitting. Paste any relevant crash offset / exit code here.

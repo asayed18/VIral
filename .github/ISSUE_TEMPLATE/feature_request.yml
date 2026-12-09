@@ -1,0 +1,16 @@
+name: Feature request
+description: Suggest an improvement for VIral
+title: "[Feature]: "
+labels: ["enhancement"]
+body:
+  - type: textarea
+    id: idea
+    attributes:
+      label: What would you like?
+      description: Describe the feature and why it matters for GTA VI on Windows PC via larp.
+    validations:
+      required: true
+  - type: textarea
+    id: alternative
+    attributes:
+      label: Workarounds you use today (optional)

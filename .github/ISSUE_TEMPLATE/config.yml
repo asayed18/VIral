@@ -1,0 +1,8 @@
+blank_issues_enabled: false
+contact_links:
+  - name: Questions & setup help (Discussions)
+    url: https://github.com/asayed18/larp-viral/discussions
+    about: Ask about setup, controls, saves, or settings before filing a bug.
+  - name: Troubleshooting guide
+    url: https://github.com/asayed18/larp-viral/blob/main/docs/troubleshooting-and-crashes.md
+    about: Fixes for exit codes -2005270523, -1073741819, -1073740791, -2147483645 and more.

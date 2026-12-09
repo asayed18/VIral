@@ -1,0 +1,73 @@
+name: Release
+
+on:
+  push:
+    tags: ["v*"]
+  workflow_dispatch:
+
+permissions:
+  contents: write
+
+jobs:
+  release:
+    name: Build & publish Windows release
+    runs-on: windows-latest
+    timeout-minutes: 90
+    env:
+      CARGO_TERM_COLOR: always
+      RUST_BACKTRACE: 1
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Install stable Rust toolchain
+        uses: dtolnay/rust-toolchain@stable
+
+      - name: Cache Cargo dependencies
+        uses: Swatinem/rust-cache@v2
+
+      - name: Build release binary
+        run: cargo build --release -p larp
+
+      - name: Package release zip
+        shell: pwsh
+        run: |
+          $version = if ($env:GITHUB_REF_TYPE -eq 'tag') { $env:GITHUB_REF_NAME } else { 'dev' }
+          $stage = 'release-staging'
+          New-Item -ItemType Directory -Force $stage | Out-Null
+          Copy-Item target/release/larp.exe $stage/
+          Copy-Item README.md, LICENSE $stage/
+          $zip = "larp-viral-$version-windows-x64.zip"
+          Compress-Archive -Path "$stage/*" -DestinationPath $zip -Force
+          $hash = (Get-FileHash $zip -Algorithm SHA256).Hash.ToLower()
+          "$hash  $zip" | Out-File -Encoding ascii checksums-sha256.txt
+          echo "ZIP_NAME=$zip" >> $env:GITHUB_ENV
+
+      - name: Upload workflow artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: ${{ env.ZIP_NAME }}
+          path: |
+            ${{ env.ZIP_NAME }}
+            checksums-sha256.txt
+          if-no-files-found: error
+
+      - name: Publish GitHub release
+        if: github.ref_type == 'tag'
+        uses: softprops/action-gh-release@v2
+        with:
+          name: VIral ${{ github.ref_name }}
+          generate_release_notes: true
+          body: |
+            **VIral (`larp-viral`) ${{ github.ref_name }}** — GPL-3.0-or-later fork of larp/LarpCity:
+            run the Xbox Series GTA VI build natively on Windows PC.
+
+            Contains **no game files**. Extract the zip, then replace `Larp\bin\larp.exe`
+            in your existing Larp runtime folder and launch via `series-s.cmd` or `series-x.cmd`.
+            See the [Quick Start](https://github.com/asayed18/larp-viral#5-step-quick-start) and
+            [Troubleshooting](https://github.com/asayed18/larp-viral/blob/main/docs/troubleshooting-and-crashes.md).
+
+            Verify downloads with `checksums-sha256.txt`. Prefer building from source?
+            `cargo build --release -p larp` (see README).
+          files: |
+            ${{ env.ZIP_NAME }}
+            checksums-sha256.txt

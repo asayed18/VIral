@@ -1,12 +1,38 @@
-# VIral
+![VIral — larp-viral: GTA VI (Xbox Series) running natively on Windows PC](assets/social-preview.png)
 
-A modified version of [larp](https://github.com/gamingwithhomie/larp) (built on [VIctory](https://github.com/Marvisak/VIctory)), a
-compatibility layer that runs an Xbox Series title natively on Windows from
-files the user supplies.
+# VIral (`larp-viral`)
+
+[![CI](https://github.com/asayed18/larp-viral/actions/workflows/ci.yml/badge.svg)](https://github.com/asayed18/larp-viral/actions/workflows/ci.yml)
+[![Latest release](https://img.shields.io/github/v/release/asayed18/larp-viral?label=latest%20release)](https://github.com/asayed18/larp-viral/releases/latest)
+[![Downloads](https://img.shields.io/github/downloads/asayed18/larp-viral/total)](https://github.com/asayed18/larp-viral/releases)
+[![License: GPL-3.0-or-later](https://img.shields.io/badge/license-GPL--3.0--or--later-blue.svg)](LICENSE)
+[![Windows](https://img.shields.io/badge/platform-Windows%2010%2F11-0078D4)](#5-step-quick-start)
+[![Rust](https://img.shields.io/badge/built%20with-Rust-orange)](#building-from-source)
+
+**Play the Xbox Series build of GTA VI natively on Windows PC.** VIral (`larp-viral`) is a
+GPL-3.0-or-later fork of [larp / LarpCity](https://github.com/larpcity/larp) (built on
+**VIctory** by Marvisak), a compatibility layer that runs an Xbox Series title
+natively on Windows from files the user supplies.
+
+> **⬇ Download the latest release:** [**asayed18/larp-viral — Latest Release**](https://github.com/asayed18/larp-viral/releases/latest)
+> — then follow the [5-Step Quick Start](#5-step-quick-start) below.
+> **Questions & setup help:** [GitHub Discussions](https://github.com/asayed18/larp-viral/discussions) ·
+> **Bugs:** [GitHub Issues](https://github.com/asayed18/larp-viral/issues) (attach `larp zip-logs` output).
 
 **This repository contains no game files, code or assets.** You need your own
 copy of the game. It is not affiliated with or endorsed by the game's
 developer or publisher.
+
+### VIral highlights
+
+- **DLSS black-screen fix path** (`LARP_UPSCALER=dlss`, Streamline) + FSR upscaling, MFG unlocker for RTX 30-series
+- **AMD `amdxc64` crash fixes** (RX 9060 XT / 9070 / 9070 XT) and **one-command NVIDIA shader-heap fix** (`larp nv-profile`)
+- **Native DualSense / DualShock 4** (USB + Bluetooth, rumble, adaptive triggers) + **Raw Input mouse & keyboard**, PlayStation/PC button prompts
+- **Phone-call voice audio fixed** (`xapu.dll` / `acphal.dll`, XMA2) and **CPU DSP reverb** (`chad.dll`)
+- **HDR10 output**, live exposure slider, display-mode/refresh controls, built-in `mods\` DLL/ASI loader
+- **7-language UI** (EN, DE, FR, PL, TR, 简体中文, 繁體中文), custom output-resolution fix (1440p/1080p/936p/720p), one-click `larp zip-logs` support packs
+
+Full feature list: [What's Added in VIral](#whats-added-in-viral).
 
 ---
 
@@ -22,20 +48,19 @@ developer or publisher.
 
 ---
 
-## Original Stock Source vs. VIral
-
-Both the **untouched original `larp` release (`1c2a608`)** and this **VIral** fork are preserved:
+## Downloads: VIral vs. Upstream vs. Original Stock
 
 | Version | Branch / Release | Direct Source ZIP |
 |---|---|---|
-| **Enhanced Fork (Recommended)** | [`main`](https://github.com/gamingwithhomie/larp/tree/main) / [**Latest Release**](https://github.com/gamingwithhomie/larp/releases/latest) | [Download Enhanced Source (.zip)](https://github.com/gamingwithhomie/larp/archive/refs/heads/main.zip) |
-| **Original Stock `larp` (`1c2a608`)** | [`stock-original`](https://github.com/gamingwithhomie/larp/tree/stock-original) / [`v1c2a608-stock-original`](https://github.com/gamingwithhomie/larp/releases/tag/v1c2a608-stock-original) | [Download Stock Source (.zip)](https://github.com/gamingwithhomie/larp/archive/refs/tags/v1c2a608-stock-original.zip) |
+| **VIral — this repo (Recommended)** | [`main`](https://github.com/asayed18/larp-viral/tree/main) / [**Latest Release**](https://github.com/asayed18/larp-viral/releases/latest) | [Download VIral Source (.zip)](https://github.com/asayed18/larp-viral/archive/refs/heads/main.zip) |
+| **Upstream larp / LarpCity (parent fork)** | [`main`](https://github.com/larpcity/larp/tree/main) / [LarpCity Releases](https://github.com/larpcity/larp/releases/latest) | [Download LarpCity Source (.zip)](https://github.com/larpcity/larp/archive/refs/heads/main.zip) |
+| **Original Stock `larp` (`1c2a608`)** | [`stock-original`](https://github.com/larpcity/larp/tree/stock-original) / [`v1c2a608-stock-original`](https://github.com/larpcity/larp/releases/tag/v1c2a608-stock-original) | [Download Stock Source (.zip)](https://github.com/larpcity/larp/archive/refs/tags/v1c2a608-stock-original.zip) |
 
 ---
 
 ## 5-Step Quick Start
 
-> **Important:** Do **not** run `larp.exe` in an empty folder! You need the full Larp runtime folder (`configure.cmd`, `series-s.cmd`, `series-x.cmd`, `bin\dlss\`, `bin\fsr\`, `bin\shader-replace\`), then replace **`Larp\bin\larp.exe`** with the binary from [**Releases**](https://github.com/gamingwithhomie/larp/releases/latest).
+> **Important:** Do **not** run `larp.exe` in an empty folder! You need the full Larp runtime folder (`configure.cmd`, `series-s.cmd`, `series-x.cmd`, `bin\dlss\`, `bin\fsr\`, `bin\shader-replace\`), then replace **`Larp\bin\larp.exe`** with the binary from the [**latest VIral release**](https://github.com/asayed18/larp-viral/releases/latest).
 
 1. **Extract base Larp package** and replace `Larp\bin\larp.exe` with the latest Enhanced `larp.exe`.
 2. **Run `configure.cmd`** and select your unpacked game folder (containing `game_scarlett_master.exe` and `.rpf` files).
@@ -56,14 +81,14 @@ Both the **untouched original `larp` release (`1c2a608`)** and this **VIral** fo
 | Symptom / Error | Cause & Fix |
 |---|---|
 | **`exit -2005270523`** (`0x887A0005` after loading screen) | **GPU Device Removed.** On NVIDIA, run `& "C:\path\to\Larp\bin\larp.exe" nv-profile --mb 2048` (or `1024`) from **Admin PowerShell**. On 8–12 GB cards, use `series-s.cmd` and set `stream_budget = 2500` in `options.ini`. |
-| **`exit -1073741819`** (`0xC0000005` on **AMD RX 9060 XT / 9070 / 9070 XT**) | **AMD `amdxc64` shader compiler crash.** Replace `Larp\bin\larp.exe` with [**v2+**](https://github.com/gamingwithhomie/larp/releases/latest) AND **delete the entire `Larp\cache` folder** before launching so broken cached DXIL is rebuilt. |
+| **`exit -1073741819`** (`0xC0000005` on **AMD RX 9060 XT / 9070 / 9070 XT**) | **AMD `amdxc64` shader compiler crash.** Replace `Larp\bin\larp.exe` with the [**latest VIral release**](https://github.com/asayed18/larp-viral/releases/latest) AND **delete the entire `Larp\cache` folder** before launching so broken cached DXIL is rebuilt. |
 | **`exit -1073740791`** (`WaterTarget: no host copy`) | **Wrong GPU or out of VRAM.** Force `Larp\bin\larp.exe` to **High Performance** in Windows Graphics Settings (fixes laptops/iGPUs), launch `series-s.cmd`, and set `stream_budget = 2000` in `options.ini`. |
 | **`exit -2147483645`** (`+0x3e42541` in `crashes.log` after title screen) | **Missing texture DB file.** Verify `<game_dir>\data\ttdb\graphics\ttdb_graphics.ttpf` (`34,411,776` bytes) exists — some repacks omit the `graphics\` subfolder. |
-| **`exit -2147483645`** (`+0x247af2d` at `System Init`, Frame 0) | **Custom output resolution assert.** **Fixed in [v4+](https://github.com/gamingwithhomie/larp/releases/latest)** (`2560x1440`, `1920x1080`, `1664x936`, `1280x720` now launch cleanly via legacy UI layout + 2 MiB-aligned UI pool sizing). On older builds, delete `resolution = ...` from `settings.ini`. |
+| **`exit -2147483645`** (`+0x247af2d` at `System Init`, Frame 0) | **Custom output resolution assert.** **Fixed in [current VIral builds](https://github.com/asayed18/larp-viral/releases/latest)** (`2560x1440`, `1920x1080`, `1664x936`, `1280x720` now launch cleanly via legacy UI layout + 2 MiB-aligned UI pool sizing). On older builds, delete `resolution = ...` from `settings.ini`. |
 | **`Error: no replacement shaders: none of these folders exists`** | You ran `larp.exe` outside the full Larp package. Place `larp.exe` inside **`Larp\bin\`** next to `shader-replace\`, `dlss\`, and `fsr\`, and launch via `series-s.cmd` / `series-x.cmd`. |
 | **Keyboard / Mouse / Controller doesn't respond at startup** | Wait for the pipeline compilation bar at the top of the screen to finish! For DualSense/controllers, also **close Steam and DS4Windows** so they don't hijack the controller. |
 | **Where is `controls.ini`? / How to transfer Darner saves?** | `controls.ini` is optional — copy [`docs/controls.example.ini`](docs/controls.example.ini) to `Larp\controls.ini` to customize keys. For saves, copy **both** `saves\` and `storage\` into `Larp\data\7952987A\` ([guide](docs/setup-and-quickstart.md#4-migrating-game-saves-darner--victory--foxhound--larp)). |
-| **Missing voice audio on phone calls** | **Fixed in [v5+](https://github.com/gamingwithhomie/larp/releases/latest)** — ported `DECODE_CONVERT_OPUS` + `CONVERT_PCM` sample-rate conversion (`xapu.dll`) and XMA2 overlap carry/resume (`acphal.dll`). Update `Larp\bin\larp.exe` to the latest release. |
+| **Missing voice audio on phone calls** | **Fixed in [current VIral builds](https://github.com/asayed18/larp-viral/releases/latest)** — ported `DECODE_CONVERT_OPUS` + `CONVERT_PCM` sample-rate conversion (`xapu.dll`) and XMA2 overlap carry/resume (`acphal.dll`). Update `Larp\bin\larp.exe` to the latest release. |
 
 ---
 
@@ -75,7 +100,7 @@ If you hit an issue not covered above, generate a sanitized log archive (your **
 & "C:\path\to\Larp\bin\larp.exe" zip-logs
 ```
 
-Attach the generated `Larp\logs\larp-logs-*.zip` along with your GPU, driver version, CPU, RAM, and launcher (`series-s` / `series-x`) in **[GitHub Issues](https://github.com/asayed18/VIral/issues)**.
+Attach the generated `Larp\logs\larp-logs-*.zip` along with your GPU, driver version, CPU, RAM, and launcher (`series-s` / `series-x`) in **[GitHub Issues](https://github.com/asayed18/larp-viral/issues)**.
 
 ---
 
@@ -118,12 +143,21 @@ cargo build --release -p larp
 
 ---
 
+## Support, Contributing & Updates
+
+- **Bugs / crashes:** open a [GitHub Issue](https://github.com/asayed18/larp-viral/issues/new/choose) and attach the `Larp\logs\larp-logs-*.zip` from `larp zip-logs` (sanitized) plus your GPU, driver, CPU, RAM, and launcher (`series-s` / `series-x`).
+- **Questions & setup help:** [GitHub Discussions](https://github.com/asayed18/larp-viral/discussions) — please check [Troubleshooting](docs/troubleshooting-and-crashes.md) and the [FAQ](docs/faq.md) first.
+- **Contributions:** read [CONTRIBUTING.md](CONTRIBUTING.md). Small, focused PRs welcome; never commit game files or prebuilt binaries.
+- **Stay updated:** click **Watch** (top of this repo) for release alerts, or **Star** if VIral helped you — it is how other GTA VI PC players find this fork.
+
+---
+
 ## Credits & License
 
-- **[VIctory](https://github.com/Marvisak/VIctory)** by Marvisak and contributors (`GPL-3.0-or-later`).
+- **VIctory** by Marvisak and contributors (`GPL-3.0-or-later`).
 - **[Darner](https://github.com/tyr0nsur/Darner)** and contributors (`GPL-3.0-or-later`) for DualSense HID, button prompts, `nv-profile`, HDR10, exposure, AMD `amdxc64` fixes, and Z-ROX controller hold.
 - **[XCL](https://github.com/ivall/xcl)** by ivall and contributors (`GPL-2.0-only`) as behavioral reference.
-- **larp** — Community Enhanced Fork optimizations: GTA VI Xbox Series → Windows compatibility layer with DLSS/FSR4 upscaling guard fix, `watch.rs` mutex guard optimization, `settings.ini` resolution/upscaler_mode tuning, and performance profiling.
+- **[larp / LarpCity](https://github.com/larpcity/larp)** — upstream Community Enhanced Fork (this repo's parent fork): GTA VI Xbox Series → Windows compatibility layer with DLSS/FSR4 upscaling guard fix, `watch.rs` mutex guard optimization, `settings.ini` resolution/upscaler_mode tuning, and performance profiling.
 - **This repository (VIral)** — Optimizations and measurements for running GTA VI on Windows via larp.
 
 Licensed under **GPL-3.0-or-later**. See [LICENSE](LICENSE).

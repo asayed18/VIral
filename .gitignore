@@ -1,0 +1,22 @@
+# Build output
+/target/
+release-staging/
+*.pdb
+*.ilk
+*.exp
+
+# Release packaging (built by .github/workflows/release.yml)
+larp-viral-*.zip
+checksums-sha256.txt
+
+# Local runtime / logs / saves (never commit game data)
+logs/
+*.log
+crashes.log
+
+# Editor / OS noise
+.vscode/
+.idea/
+.DS_Store
+Thumbs.db
+Desktop.ini
