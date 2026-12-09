@@ -326,6 +326,9 @@ pub(crate) struct State {
     /// while both are the same they are not noted again
     /// ([`State::targets_used`]). Dropped whenever the targets are set.
     targets_noted: Option<((u64, u64), u32)>,
+    /// Texture uses already noted on the host list ([`TextureUses`]), in
+    /// a `RefCell` for the `&self` binds that note them.
+    texture_uses: std::cell::RefCell<TextureUses>,
     /// The title's primitive topology (the host's may differ).
     topology: u32,
     /// What the title set that goes straight onto the host list, kept for
@@ -1118,6 +1121,76 @@ enum Steady {
     Held { writes: bool },
     Object,
     Texture,
+}
+
+/// Texture uses a state's draws already noted on a host list
+/// (`HostList::uses`), by host copy and title resource, with the class
+/// noted and the states seen since it: while the list's `uses_key`
+/// stands, a noted texture's last use is the class held here and the
+/// note's other effects (its host copy in the list's written set, the
+/// states seen) already stand, so a repeat in the same class with no
+/// unseen state takes none of the list's locks. The key changes at
+/// every change of any texture's last use on the list and at its
+/// reset, as [`State::targets_noted`] relies on; a use noted outside
+/// these draws in the same class only grows the states seen past what
+/// is held here. A copy of the layer's own (`HostTexture::rest`) is
+/// never held: noting it may move it on the list.
+#[derive(Default)]
+struct TextureUses {
+    epoch: Option<(u64, u64)>,
+    /// Host copy (held, so its pointer is not reused), title resource,
+    /// class noted, states seen since that class.
+    entries: Vec<(std::sync::Arc<crate::resource::HostTexture>, usize, u32, u32)>,
+}
+
+impl TextureUses {
+    fn clear(&mut self) {
+        self.epoch = None;
+        self.entries.clear();
+    }
+
+    /// [`HostList::uses`] of `wanted` for `copy`, unless an earlier note
+    /// of this state's already stands for it in the same class.
+    fn note(&mut self, list: &HostList, resource: This, copy: &std::sync::Arc<crate::resource::HostTexture>, wanted: u32) {
+        let class = crate::host::use_class(wanted);
+        let key = list.uses_key();
+        if self.epoch != Some(key) {
+            self.epoch = Some(key);
+            self.entries.clear();
+        }
+        let own = copy.rest().is_some();
+        if !own
+            && self
+                .entries
+                .iter()
+                .any(|(c, r, cl, seen)| *r == resource as usize && std::sync::Arc::ptr_eq(c, copy) && *cl == class && seen & wanted == wanted)
+            && list.uses_key() == key
+        {
+            return;
+        }
+        list.uses(resource, copy, wanted);
+        if own {
+            return;
+        }
+        // The note changed the key if the class changed; the entries
+        // but this copy's still stand under the new one.
+        self.epoch = Some(list.uses_key());
+        match self
+            .entries
+            .iter_mut()
+            .find(|(c, r, _, _)| *r == resource as usize && std::sync::Arc::ptr_eq(c, copy))
+        {
+            Some((_, _, cl, seen)) => {
+                if *cl == class {
+                    *seen |= wanted;
+                } else {
+                    *cl = class;
+                    *seen = wanted;
+                }
+            }
+            None => self.entries.push((copy.clone(), resource as usize, class, wanted)),
+        }
+    }
 }
 
 impl Steady {
@@ -1986,6 +2059,7 @@ impl State {
             targets_key,
             depth_state,
             targets_noted,
+            texture_uses,
             topology,
             topology_set,
             target_handles,
@@ -2043,6 +2117,7 @@ impl State {
         *targets_key = 0;
         *depth_state = 0;
         *targets_noted = None;
+        texture_uses.borrow_mut().clear();
         *topology = 0;
         *topology_set = false;
         target_handles.reuse();
@@ -4802,7 +4877,7 @@ impl State {
                 let why = if now != 0 { now } else { host.null_why(index) };
                 crate::nullviews::note(why, u.slot, u.table_offset_dwords, &view);
             }
-            readable(list, u.kind, &view, None);
+            readable(list, u.kind, &view, None, &self.texture_uses);
             #[cfg(feature = "diagnostics")]
             if crate::descriptor::host::is_texture_view(&view) {
                 crate::texlevels::bind(std::ptr::from_ref(list) as usize, handle);
@@ -5540,7 +5615,7 @@ impl State {
             if let Some(taken) = stage::find(&r, &self.live)
                 && taken.index() == word
             {
-                return match readable(list, kind, taken.view(), Some(&taken)) {
+                return match readable(list, kind, taken.view(), Some(&taken), &self.texture_uses) {
                     Some(steady) if self.seen.named.test(n) => {
                         self.seen.made_ready(list, n, steady);
                         Some(steady.lasts())
@@ -5551,7 +5626,7 @@ impl State {
         }
         match crate::descriptor::view(handle) {
             Some(View::Constant(..)) | None => Some(Lasts::List),
-            Some(view) => readable(list, kind, &view, None).map(Steady::lasts),
+            Some(view) => readable(list, kind, &view, None, &self.texture_uses).map(Steady::lasts),
         }
     }
 
@@ -5714,8 +5789,8 @@ impl State {
         }
         // What follows a view's slot: its memory made readable if the stage
         // reads the entry.
-        let after = |view: &View, staged: Option<&stage::Taken>| {
-            if read { readable(list, kind, view, staged) } else { None }
+        let after = |uses: &std::cell::RefCell<TextureUses>, view: &View, staged: Option<&stage::Taken>| {
+            if read { readable(list, kind, view, staged, uses) } else { None }
         };
         // A buffer view the stage reads left null: counted by why for the
         // stage's program (`crate::nullviews`).
@@ -5760,7 +5835,7 @@ impl State {
                     // (A view whose making noted something is made
                     // readable at every use: the note is counted so.)
                     if !n.is_some_and(|n| self.seen.ready(list, n, kind, texture).is_some())
-                        && let Some(steady) = after(taken.view(), Some(&taken))
+                        && let Some(steady) = after(&self.texture_uses, taken.view(), Some(&taken))
                         && let Some(n) = n
                         && why == 0
                     {
@@ -5785,7 +5860,7 @@ impl State {
                             index
                         }
                     };
-                    let steady = after(&view, None);
+                    let steady = after(&self.texture_uses, &view, None);
                     count(single_kind);
                     as_constants();
                     return Some(Entry { word: index, owed: steady.is_none(), lasts: lasts_of(steady), own: Own::Refused });
@@ -5863,7 +5938,7 @@ impl State {
                     }
                 };
                 null_read(&view);
-                let steady = after(&view, None);
+                let steady = after(&self.texture_uses, &view, None);
                 count(single_kind);
                 as_constants();
                 Some(Entry { word: index, owed: steady.is_none(), lasts: lasts_of(steady), own: Own::View })
@@ -5898,7 +5973,7 @@ impl State {
         if let Some(resource) = host.make_held(index, &view) {
             self.held.push(HeldResource(resource));
         }
-        readable(list, kind, &view, None);
+        readable(list, kind, &view, None, &self.texture_uses);
         crate::tablefill::add(crate::tablefill::N::ByteViews, 1);
         Some(index)
     }
@@ -5921,7 +5996,7 @@ impl State {
         if let Some(resource) = host.make_held(index, twin) {
             self.held.push(HeldResource(resource));
         }
-        readable(list, kind, view, None);
+        readable(list, kind, view, None, &self.texture_uses);
         crate::halves::add(crate::halves::N::Twins, 1);
         Some(index)
     }
@@ -6811,6 +6886,7 @@ fn readable(
     kind: ResourceType,
     view: &View,
     staged: Option<&crate::descriptor::stage::Taken>,
+    uses: &std::cell::RefCell<TextureUses>,
 ) -> Option<Steady> {
     #[cfg(feature = "diagnostics")]
     use crate::descriptor::host::drawstat;
@@ -6984,7 +7060,7 @@ fn readable(
                 let written_here = side.cast && CAST_USE.with_borrow_mut(|c| c.read(*resource));
                 if !written_here {
                     const SHADER_READ: u32 = 0x40 | 0x80;
-                    list.uses(this, copy, SHADER_READ);
+                    uses.borrow_mut().note(list, this, copy, SHADER_READ);
                 }
                 // Read again in the list, the note stands until a texture
                 // of the list is written: but a view placed by the title,
@@ -7029,7 +7105,7 @@ fn readable(
                 crate::skinstat::written(*resource as usize, &d);
             }
             if let Some(copy) = &side.copy {
-                list.uses(*resource as This, copy, UNORDERED_ACCESS);
+                uses.borrow_mut().note(list, *resource as This, copy, UNORDERED_ACCESS);
                 match &side.twin {
                     // Unordered access to a depth texture is its colour
                     // twin's, which holds what the texture does from the

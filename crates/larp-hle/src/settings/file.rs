@@ -161,16 +161,34 @@ fn localize_start_reason(why: &str) -> &str {
 }
 
 /// The baseline a first-run file writes instead of `default` for one key:
-/// the output size and the upscaler mode this layer is tuned for. Only a
-/// file written because there was none gets these; an existing file's
-/// values are never rewritten by defaults. (`upscaler_mode`'s layer
-/// default already is `performance`; written out, the baseline is in the
-/// file in so many words. `resolution` would otherwise leave the title's
-/// saved size.)
+/// the output size and upscaler mode this layer is tuned for, plus low
+/// values for the expensive fixed-cost passes (volumetrics, global
+/// illumination, reflections, directional/local shadows, water,
+/// particles, RT shadows, SSRO samples) and short LOD distances
+/// (`grass_lod`, `lod_scale`). Those fixed-cost passes dominate frame
+/// time at city density and do not scale with render resolution; LOD
+/// distances cut draw counts. Only a file written because there was
+/// none gets these; an existing file's values are never rewritten by
+/// defaults, and users can raise any of them in F10/the file afterwards.
+/// (`upscaler_mode`'s layer default already is `performance`; written
+/// out, the baseline is in the file in so many words. `resolution`
+/// would otherwise leave the title's saved size.)
 fn first_run_baseline(key: &str) -> Option<&'static str> {
     match key {
         "resolution" => Some("1920x1080"),
         "upscaler_mode" => Some("performance"),
+        "volumetrics_quality" => Some("low"),
+        "global_illumination_quality" => Some("low"),
+        "reflection_quality" => Some("low"),
+        "directional_shadow_quality" => Some("low"),
+        "local_shadow_quality" => Some("low"),
+        "water_quality" => Some("low"),
+        "particle_quality" => Some("low"),
+        "grass_lod" => Some("0.25"),
+        "lod_scale" => Some("0.5"),
+        "ssro_sample_count" => Some("1"),
+        "rt_directional_shadows" => Some("low"),
+        "rt_local_shadows" => Some("low"),
         _ => None,
     }
 }
@@ -183,9 +201,11 @@ pub(super) fn default_text() -> String {
         "; The compatibility layer's settings for this title: the title's graphics settings, which the
 ; console build has no menu for, and the layer's own options.
 ;
-; `default` leaves the title's own value (the layer's, for one of the layer's options): with every key at
-; default this file changes nothing, except `resolution` and `upscaler_mode`, which a first run writes at
-; their baselines (1920x1080, performance). Change them freely; an existing file is never rewritten by
+; `default` leaves the title's own value (the layer's, for one of the layer's options). A first run
+; instead writes baselines: `resolution` 1920x1080, `upscaler_mode` performance, the fixed-cost
+; volumetrics / global illumination / reflection / directional and local shadow / water / particle /
+; RT shadow quality keys at low, `grass_lod` at 0.25, `lod_scale` at 0.5 and `ssro_sample_count` at 1.
+; Every other key stays at default. Change any of them freely; an existing file is never rewritten by
 ; defaults. The menu over the game (F10) shows the same options and writes
 ; each change here at once, keeping these comments. An environment variable that sets the same thing
 ; (each option's comment names it) wins over this file. Unknown keys and values not listed are
@@ -221,16 +241,46 @@ mod tests {
     use super::*;
 
     #[test]
-    fn first_run_file_has_the_baselines_and_nothing_else_set() {
+    fn first_run_file_has_perf_preset_baselines_and_nothing_else_set() {
+        // The full first-run baseline set: resolution/upscaler plus the
+        // fixed-cost passes at low and short LOD distances.
+        const BASELINES: &[(&str, &str)] = &[
+            ("resolution", "1920x1080"),
+            ("upscaler_mode", "performance"),
+            ("volumetrics_quality", "low"),
+            ("global_illumination_quality", "low"),
+            ("reflection_quality", "low"),
+            ("directional_shadow_quality", "low"),
+            ("local_shadow_quality", "low"),
+            ("water_quality", "low"),
+            ("particle_quality", "low"),
+            ("grass_lod", "0.25"),
+            ("lod_scale", "0.5"),
+            ("ssro_sample_count", "1"),
+            ("rt_directional_shadows", "low"),
+            ("rt_local_shadows", "low"),
+        ];
         let text = default_text();
-        assert!(text.contains("resolution = 1920x1080\n"), "resolution baseline:\n{text}");
-        assert!(text.contains("upscaler_mode = performance\n"), "upscaler_mode baseline:\n{text}");
-        assert!(!text.contains("resolution = default"), "resolution not at default:\n{text}");
-        assert!(!text.contains("upscaler_mode = default"), "upscaler_mode not at default:\n{text}");
+        for &(key, want) in BASELINES {
+            assert!(
+                text.contains(&format!("{key} = {want}\n")),
+                "{key} baseline {want}:\n{text}"
+            );
+            assert!(
+                !text.contains(&format!("{key} = default")),
+                "{key} not at default:\n{text}"
+            );
+            assert_eq!(first_run_baseline(key), Some(want), "{key} baseline");
+        }
         for s in SETTINGS {
-            if matches!(s.key, "resolution" | "upscaler_mode") {
-                // The baseline must be a value the option actually takes.
-                let want = first_run_baseline(s.key).expect("a baseline");
+            if let Some(want) = first_run_baseline(s.key) {
+                // The baseline must be a value the option actually takes,
+                // and must be one of the expected perf-preset baselines.
+                assert!(
+                    BASELINES.contains(&(s.key, want)),
+                    "{} = {want} is an unexpected baseline",
+                    s.key
+                );
                 assert!(
                     s.choices.iter().any(|c| c.text == want),
                     "{} = {want} is not one of its choices",
@@ -243,6 +293,10 @@ mod tests {
                     s.key
                 );
             }
+        }
+        // Every expected baseline key exists in SETTINGS.
+        for &(key, _) in BASELINES {
+            assert!(SETTINGS.iter().any(|s| s.key == key), "{key} in SETTINGS");
         }
     }
 }

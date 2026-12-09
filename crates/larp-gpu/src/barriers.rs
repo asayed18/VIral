@@ -373,16 +373,48 @@ pub(crate) fn read_first(texture: &ID3D12Resource, last: u32, depth: bool) -> Op
     Some(around(texture, [0, 0, 0, 0, 0, 0], layout, ACCESS_COPY_SOURCE))
 }
 
+/// One `Barrier` call of the texture barriers `barriers` into `list7`, a
+/// list of the layer's own (nothing for none): for a caller that already
+/// holds the list as `ID3D12GraphicsCommandList7`
+/// (`HostList::list7`), so no `QueryInterface` is paid per call.
+pub(crate) fn record_textures7(list7: &ID3D12GraphicsCommandList7, barriers: &[Texture]) {
+    if barriers.is_empty() {
+        return;
+    }
+    record(list7, &[], barriers);
+}
+
 /// One `Barrier` call of the texture barriers `barriers` into `list`, a
 /// list of the layer's own (nothing for none).
+///
+/// The cast to `ID3D12GraphicsCommandList7` is cached per thread (the last
+/// list this thread recorded barriers into): the cache holds the list
+/// itself, so its pointer cannot be reused by another list while the
+/// entry stands, and a hit is the same list's cast. A caller with a
+/// `HostList` takes [`record_textures7`] instead.
 pub(crate) fn record_textures(list: &ID3D12GraphicsCommandList, barriers: &[Texture]) {
     if barriers.is_empty() {
         return;
     }
-    match list.cast::<ID3D12GraphicsCommandList7>() {
-        Ok(list7) => record(&list7, &[], barriers),
-        Err(e) => crate::host::fail(format_args!("a host list is no ID3D12GraphicsCommandList7 ({e})")),
+    thread_local! {
+        static LIST7: std::cell::RefCell<Option<(usize, ID3D12GraphicsCommandList, ID3D12GraphicsCommandList7)>> =
+            const { std::cell::RefCell::new(None) };
     }
+    let raw = list.as_raw() as usize;
+    LIST7.with(|cache| {
+        let mut cache = cache.borrow_mut();
+        let hit = cache.as_ref().is_some_and(|(at, _, _)| *at == raw);
+        if !hit {
+            match list.cast::<ID3D12GraphicsCommandList7>() {
+                Ok(list7) => *cache = Some((raw, list.clone(), list7)),
+                Err(e) => {
+                    crate::host::fail(format_args!("a host list is no ID3D12GraphicsCommandList7 ({e})"));
+                }
+            }
+        }
+        let list7 = &cache.as_ref().expect("the cast just stored").2;
+        record(list7, &[], barriers);
+    });
 }
 
 /// The barriers that take the whole of a depth texture from the common
