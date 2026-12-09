@@ -12347,6 +12347,10 @@ impl Host {
             match resized {
                 Ok(()) => {
                     (p.width, p.height, p.format) = (width, height, format);
+            PICTURE_SIZE.store(
+                (u64::from(width) << 32) | u64::from(height),
+                Ordering::Relaxed,
+            );
                     crate::hdr::apply_swap_chain(&p.swap_chain, format);
                     tracing::info!(
                         width,
@@ -12559,6 +12563,10 @@ impl Host {
                 tracing::warn!(error = %e, "window: DXGI still handles Alt+Enter (its full-screen state shows nothing)");
             }
             SHOWN_IN.store(hwnd.0 as usize, Ordering::Release);
+            PICTURE_SIZE.store(
+                (u64::from(width) << 32) | u64::from(height),
+                Ordering::Relaxed,
+            );
             // Apply startup display mode (`LARP_DISPLAY_MODE=borderless|fullscreen|windowed`)
             // and optional exclusive fullscreen refresh rate (`LARP_DISPLAY_REFRESH=<Hz>`).
             let display_mode = std::env::var("LARP_DISPLAY_MODE")
@@ -12568,8 +12576,8 @@ impl Host {
                 .to_ascii_lowercase();
             match display_mode.as_str() {
                 "borderless" | "borderless-fullscreen" | "borderless_fullscreen" => {
-                    switch_borderless(hwnd);
-                    tracing::info!("display mode: borderless fullscreen applied at startup");
+                    request_borderless(hwnd);
+                    tracing::info!("display mode: borderless fullscreen requested at startup");
                 }
                 "fullscreen" | "exclusive" => {
                     if let Some(hz) = std::env::var("LARP_DISPLAY_REFRESH")
@@ -12593,7 +12601,7 @@ impl Host {
                     if swap_chain.SetFullscreenState(true, None).is_ok() {
                         tracing::info!("display mode: exclusive fullscreen applied at startup");
                     } else {
-                        switch_borderless(hwnd);
+                        request_borderless(hwnd);
                         tracing::info!("display mode: exclusive fullscreen refused, fell back to borderless");
                     }
                 }
@@ -12648,6 +12656,11 @@ fn title_window() -> Option<HWND> {
 
 /// The window the swap chain shows the picture in; 0 before there is one.
 static SHOWN_IN: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
+
+/// The picture's size, packed width in the high half: its aspect sizes the
+/// borderless window ([`switch_borderless`]) so the picture is never
+/// stretched to a monitor of another aspect.
+static PICTURE_SIZE: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
 
 /// The DPI of the monitor the picture's window is on, and the height of the
 /// window's client area in that monitor's pixels: for the size of what the
@@ -13230,10 +13243,64 @@ extern "system" fn window_proc(
 /// the window the picture is shown in, which then goes no further. The key
 /// switches that window between how it was and a borderless window over
 /// its monitor ([`switch_borderless`]). The swap chain is not touched: its
-/// buffers keep the title's size and stretch to the window, as they do to
-/// a window of any size, so neither the copy into them nor frame
-/// generation (made for the picture's size) is told anything.
+/// buffers keep the title's size, so neither the copy into them nor frame
+/// generation (made for the picture's size) is told anything; the window
+/// keeps the picture's aspect over a black backdrop instead of stretching
+/// the picture to a monitor of another aspect.
+/// Asks the shown window's own thread to switch it borderless
+/// ([`switch_borderless`]), posted by [`request_borderless`] and taken in
+/// [`alt_enter`], which every procedure of that window reaches first.
+const BORDERLESS_MSG: u32 = WM_USER + 0x4c50;
+
+/// Posts [`BORDERLESS_MSG`] to `hwnd` instead of switching it here: this
+/// thread (making the swap chain, before the first present) is not the
+/// window's thread, and `SetWindowPos` from here sends window messages to
+/// that thread and waits for them — the window's thread is itself waiting
+/// for the first frame, so the switch deadlocked startup (observed:
+/// no frame begun, log stopped, at `LARP_DISPLAY_MODE=borderless`).
+/// Falls back to switching here when the message cannot be posted. A
+/// thread reposts it for a few seconds until [`alt_enter`] takes it: a
+/// post made before the window's procedure is hooked (the swap chain can
+/// be made before the title hooks its window) is answered by the title's
+/// own procedure and lost, which left the startup switch unapplied.
+fn request_borderless(hwnd: HWND) {
+    // SAFETY: posting a private message to our own window.
+    let posted = unsafe { PostMessageW(Some(hwnd), BORDERLESS_MSG, WPARAM(0), LPARAM(0)) };
+    if posted.is_err() {
+        switch_borderless(hwnd);
+        return;
+    }
+    let raw = hwnd.0 as usize;
+    std::thread::spawn(move || {
+        for _ in 0..40 {
+            if BORDERLESS_TAKEN.load(Ordering::Relaxed) {
+                return;
+            }
+            // SAFETY: posting a private message to our own window.
+            let _ = unsafe {
+                PostMessageW(
+                    Some(HWND(raw as *mut std::ffi::c_void)),
+                    BORDERLESS_MSG,
+                    WPARAM(0),
+                    LPARAM(0),
+                )
+            };
+            std::thread::sleep(std::time::Duration::from_millis(250));
+        }
+    });
+}
+
+/// Whether a posted [`BORDERLESS_MSG`] was taken: stops the reposts of
+/// [`request_borderless`], and repeats of it after the switch.
+static BORDERLESS_TAKEN: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+
 pub fn alt_enter(hwnd: *mut std::ffi::c_void, message: u32, wparam: usize, lparam: isize) -> bool {
+    if message == BORDERLESS_MSG && hwnd as usize == SHOWN_IN.load(Ordering::Acquire) {
+        if !BORDERLESS_TAKEN.swap(true, Ordering::Relaxed) {
+            switch_borderless(HWND(hwnd));
+        }
+        return true;
+    }
     // Alt held: bit 29 of the key's flags.
     const ALT: isize = 1 << 29;
     // The key was already down: a repeat.
@@ -13261,6 +13328,8 @@ struct Windowed {
     style: isize,
     ex_style: isize,
     placement: WINDOWPLACEMENT,
+    /// The black window behind the bars, 0 when there is none.
+    backdrop: usize,
 }
 
 // SAFETY: a window's handle as a number and plain values.
@@ -13277,6 +13346,9 @@ fn switch_borderless(hwnd: HWND) {
     // SAFETY: our caller's window, on its own thread; plain calls on it.
     unsafe {
         if let Some(was) = was.filter(|w| w.hwnd == hwnd.0 as usize) {
+            if was.backdrop != 0 {
+                let _ = DestroyWindow(HWND(was.backdrop as *mut std::ffi::c_void));
+            }
             SetWindowLongPtrW(hwnd, GWL_STYLE, was.style);
             SetWindowLongPtrW(hwnd, GWL_EXSTYLE, was.ex_style);
             let _ = SetWindowPlacement(hwnd, &was.placement);
@@ -13308,24 +13380,122 @@ fn switch_borderless(hwnd: HWND) {
         SetWindowLongPtrW(hwnd, GWL_STYLE, style & !frame);
         SetWindowLongPtrW(hwnd, GWL_EXSTYLE, ex_style & !edges);
         let m = monitor.rcMonitor;
+        // The largest rect inside the monitor with the picture's aspect,
+        // centred: DWM stretches the picture to the window, so a window of
+        // the monitor's aspect would stretch it; this one cannot. The
+        // bars either side are a black window behind this one, covering
+        // the monitor. Without a known picture size the monitor is covered.
+        let packed = PICTURE_SIZE.load(Ordering::Relaxed);
+        let (pw, ph) = ((packed >> 32) as i64, (packed & 0xffff_ffff) as i64);
+        let (mw, mh) = (i64::from(m.right - m.left), i64::from(m.bottom - m.top));
+        let (mut fw, mut fh) = (mw, mh);
+        if pw > 0 && ph > 0 && mw > 0 && mh > 0 {
+            fh = mh.min(mw * ph / pw);
+            fw = fh * pw / ph;
+            if fw > mw {
+                fw = mw;
+                fh = mw * ph / pw;
+            }
+        }
+        let (fit_left, fit_top) = (
+            m.left + ((mw - fw) / 2) as i32,
+            m.top + ((mh - fh) / 2) as i32,
+        );
+        let backdrop = black_backdrop(m, hwnd);
         let _ = SetWindowPos(
             hwnd,
             Some(HWND_TOP),
-            m.left,
-            m.top,
-            m.right - m.left,
-            m.bottom - m.top,
+            fit_left,
+            fit_top,
+            fw as i32,
+            fh as i32,
             SWP_NOOWNERZORDER | SWP_FRAMECHANGED,
         );
-        *WINDOWED.lock().unwrap_or_else(|e| e.into_inner()) =
-            Some(Windowed { hwnd: hwnd.0 as usize, style, ex_style, placement });
+        *WINDOWED.lock().unwrap_or_else(|e| e.into_inner()) = Some(Windowed {
+            hwnd: hwnd.0 as usize,
+            style,
+            ex_style,
+            placement,
+            backdrop: backdrop.0 as usize,
+        });
         tracing::debug!(
             left = m.left,
             top = m.top,
-            width = m.right - m.left,
-            height = m.bottom - m.top,
-            "Alt+Enter: the window covers its monitor, without a frame"
+            monitor_width = m.right - m.left,
+            monitor_height = m.bottom - m.top,
+            width = fw,
+            height = fh,
+            "Alt+Enter: the window covers its monitor, without a frame and without stretching the picture"
         );
+    }
+}
+
+extern "system" fn bars_proc(
+    hwnd: HWND,
+    message: u32,
+    wparam: WPARAM,
+    lparam: LPARAM,
+) -> LRESULT {
+    // SAFETY: the default handling for the backdrop window.
+    unsafe { DefWindowProcW(hwnd, message, wparam, lparam) }
+}
+
+/// A black window covering `monitor`, directly below `below` in the
+/// z-order: the bars beside the aspect-fitted borderless window
+/// ([`switch_borderless`]) show it instead of the desktop. Below the
+/// picture window, not at the very bottom — at `HWND_BOTTOM` the shell's
+/// wallpaper window can sit above it and the bars stay transparent.
+/// Null when it cannot be made (the bars then show the desktop, and the
+/// picture is still not stretched).
+fn black_backdrop(monitor: RECT, below: HWND) -> HWND {
+    use windows::Win32::Foundation::COLORREF;
+    use windows::Win32::Graphics::Gdi::{CreateSolidBrush, HBRUSH};
+    // SAFETY: plain window creation for our own backdrop class.
+    unsafe {
+        let Ok(instance) = GetModuleHandleW(None) else {
+            return HWND(std::ptr::null_mut());
+        };
+        static BRUSH: std::sync::OnceLock<usize> = std::sync::OnceLock::new();
+        let brush = HBRUSH(
+            *BRUSH.get_or_init(|| CreateSolidBrush(COLORREF(0)).0 as usize)
+                as *mut std::ffi::c_void,
+        );
+        let class = WNDCLASSEXW {
+            cbSize: size_of::<WNDCLASSEXW>() as u32,
+            lpfnWndProc: Some(bars_proc),
+            hInstance: instance.into(),
+            hbrBackground: brush,
+            lpszClassName: w!("larp-bars"),
+            ..Default::default()
+        };
+        RegisterClassExW(&class);
+        let backdrop = CreateWindowExW(
+            WS_EX_NOACTIVATE,
+            w!("larp-bars"),
+            w!("larp-bars"),
+            WS_POPUP | WS_VISIBLE,
+            monitor.left,
+            monitor.top,
+            monitor.right - monitor.left,
+            monitor.bottom - monitor.top,
+            None,
+            None,
+            Some(instance.into()),
+            None,
+        )
+        .unwrap_or(HWND(std::ptr::null_mut()));
+        if !backdrop.0.is_null() {
+            let _ = SetWindowPos(
+                backdrop,
+                Some(below),
+                monitor.left,
+                monitor.top,
+                monitor.right - monitor.left,
+                monitor.bottom - monitor.top,
+                SWP_NOACTIVATE | SWP_NOOWNERZORDER,
+            );
+        }
+        backdrop
     }
 }
 
